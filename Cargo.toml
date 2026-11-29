@@ -14,6 +14,9 @@ jiff = "0.2"
 libloading = "0.9.1"
 md-5 = "0.11.0"
 memchr = "2.8.3"
+# ONNX Runtime 绑定：load-dynamic 表示运行时动态加载 onnxruntime.dll，
+# 不需要 C 编译器、也不会把 ORT 静态链进 exe。
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-19"] }
 ruzstd = "0.9.1"
 serde_json = "1"
 sha2 = "0.10"

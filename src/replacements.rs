@@ -181,5 +181,8 @@ mod tests {
         assert!(rules.contains(&("三🀄️三".to_string(), "三中三".to_string())));
         assert!(rules.contains(&("二🀄️二".to_string(), "二中二".to_string())));
         assert!(rules.contains(&("×".to_string(), "拖".to_string())));
+        // 当前配置里的补充规则。
+        assert!(rules.contains(&("特码碰".to_string(), "特碰".to_string())));
+        assert!(rules.contains(&("三中二中二".to_string(), "三中三二中二".to_string())));
     }
 }

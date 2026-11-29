@@ -12,3 +12,6 @@ rule	三🀄️三	三中三
 rule	二🀄️二	二中二
 rule	×	拖
 rule	✖	拖
+rule	特码碰	特碰
+rule	三中二中	三中三二中二
+rule	三中二中二	三中三二中二

@@ -104,6 +104,7 @@ kw	stakePrefix	每组
 kw	stakePrefix	一注
 kw	stakePrefix	每注
 kw	stakePrefix	1组
+kw	stakePrefix	个
 kw	totalStake	总共
 kw	totalStake	合计
 kw	totalStake	共

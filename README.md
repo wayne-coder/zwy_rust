@@ -134,7 +134,7 @@ Windows 桌面工具：读取当前已登录微信 4.x 的本地数据库，按�
 PowerShell：
 
 ```powershell
-$env:PATH = "D:\A-Wayen\project\zwy_rust\tools\msys64\mingw64\bin;$env:USERPROFILE\.cargo\bin;$env:PATH"
+$env:PATH = "D:\A-Wayen\project\zwy_rust_1\tools\msys64\mingw64\bin;$env:USERPROFILE\.cargo\bin;$env:PATH"
 cargo build --release
 Copy-Item target\release\wechat_viewer.exe "小掌柜.exe"
 
@@ -142,6 +142,9 @@ cp target/release/wechat_viewer.exe 小掌柜.exe
 ```
 
 产物：`target\release\wechat_viewer.exe`（静态链接，只依赖 Windows 系统 DLL）。
+PaddleOCR 是可选功能：模型和 `onnxruntime.dll` 放在
+`%LOCALAPPDATA%\WechatViewer\paddleocr\`，缺失时自动回退 Windows OCR。
+模型目录、字典和微调流程见 [training/README.md](training/README.md)。
 
 自定义 exe / 窗口图标：把 `app.ico`、`app.png` 放进 [assets/](assets/) 后重新构建，
 详见 [assets/README.md](assets/README.md)。
@@ -153,10 +156,16 @@ cp target/release/wechat_viewer.exe 小掌柜.exe
 .\小掌柜.exe --import-test <会话ID> [日期] [开始时间] [结束时间] [since_sort]
 # 例：.\小掌柜.exe --import-test 58545017002@chatroom 2026-11-20 19:00 20:00
 # 传 since_sort（毫秒）可验证实时监控使用的增量查询
+
+# PaddleOCR 诊断
+.\小掌柜.exe --ocr-status                  # 模型/字典/DLL 状态与解码模式
+.\小掌柜.exe --ocr-selftest 截图.png       # 直接识别一张图片
+.\小掌柜.exe --ocr-clipboard               # 识别当前剪贴板图片（同界面按钮）
+.\小掌柜.exe --export-ocr-dict 字典.txt    # 按当前关键词导出小字典
 ```
 
 不启动界面，摘要写入 `%TEMP%\WechatViewer\selftest.txt` /
-`%TEMP%\WechatViewer\import_test.txt`。
+`%TEMP%\WechatViewer\import_test.txt`（OCR 诊断写入同目录的 `ocr_*.txt`）。
 
 环境变量：
 
@@ -164,6 +173,7 @@ cp target/release/wechat_viewer.exe 小掌柜.exe
 | --- | --- |
 | `WV_DEBUG=1` | 在标准错误打印各阶段耗时 |
 | `WV_NO_LIVE=1` | 跳过内存扫描，仅测试本地密钥缓存路径 |
+| `WECHAT_VIEWER_PADDLE_DIR` | 覆盖 PaddleOCR 模型目录（调试/便携使用） |
 
 ## 代码结构
 
@@ -180,6 +190,8 @@ cp target/release/wechat_viewer.exe 小掌柜.exe
 | `src/locate.rs` | 微信数据目录 / 账号目录定位 |
 | `src/cache.rs` | DPAPI 加密的密钥缓存 |
 | `src/avatars.rs` | 头像解码与 CDN 补拉（WinHTTP） |
+| `src/ocr.rs` | 剪贴板图片读取、Windows OCR、词库纠错、小字典导出 |
+| `src/paddle_ocr.rs` | PaddleOCR（PP-OCRv4 det/rec）ONNX 推理，失败回退 Windows OCR |
 | `src/model.rs` | 数据模型 |
 
 ## 已知限制

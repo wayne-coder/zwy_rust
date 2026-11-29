@@ -2,6 +2,9 @@
 /tmp
 /tools/msys64
 /*.exe
+/*.dll
+/assets/onnxruntime.dll
+/paddleocr
 /samples
 /training/train_data
 /training/output

@@ -4848,14 +4848,45 @@ impl ViewerApp {
 
     /// 跳到主页的注单消息：选中这一条并滚动到它。
     ///
-    /// 出账单序号格只带 `self.orders` 的下标；这里清掉成员筛选，保证这一条在
-    /// 主页列表里可见（分组筛选保留——它本来就在当前分组里）。
+    /// 出账单序号格只带 `self.orders` 的下标。这里要保证目标在主页列表里可见，
+    /// 同时尽量保持总账当时的筛选上下文（成员 / 分组），否则列表突然变长、目标
+    /// 跑到别处，看起来就像「跳到了别的位置」。另外必须切回「未撤回」页签，
+    /// 否则主页根本不渲染注单行。
     fn jump_to_order(&mut self, index: usize) -> bool {
         let Some(row) = self.orders.get(index).cloned() else {
             return false;
         };
-        self.member_focus = None;
+        // 成员筛选若本来就包含目标行就保留：总账就是按当前筛选构建的，保留后
+        // 主页列表与总账看到的是同一批记录，滚动位置不会因为列表突然变长而“跑偏”。
+        // 只有目标不在当前成员筛选里时才清掉，保证它可见。
+        if self
+            .member_focus
+            .as_ref()
+            .is_some_and(|k| !k.matches_row(&row))
+        {
+            self.member_focus = None;
+        }
         self.page = Page::Home;
+        // 从「引用 / 已撤回」页签跳回来时必须切回注单列表，否则主页根本不渲染
+        // 注单行，选中和滚动都不会发生。
+        self.order_tab = OrderTab::Active;
+        // 当前分组若不含目标行（例如总账是在别的分组上下文里打开的），切到目标
+        // 行所属的分组；不属于任何分组时退回全部分组。
+        let keep_group = match self.order_filter.as_deref() {
+            None => true,
+            Some(name) => self
+                .groups
+                .iter()
+                .find(|g| g.name == name)
+                .is_some_and(|g| g.matches(&row)),
+        };
+        if !keep_group {
+            self.order_filter = self
+                .groups
+                .iter()
+                .find(|g| g.matches(&row))
+                .map(|g| g.name.clone());
+        }
         let key = (
             row.sort,
             row.chat.clone(),
@@ -10191,14 +10222,17 @@ impl ViewerApp {
             return;
         }
         let mut text = String::new();
-        text.push_str(&self.single_region);
-        text.push('\n');
         if self.single_play != "自动识别" {
             text.push_str(&self.single_play);
             text.push('\n');
         }
         text.push_str(raw);
-        self.single_preview = Some(safe_convert(&text, &self.keywords, &self.replacements));
+        self.single_preview = Some(safe_convert_with_region(
+            &text,
+            &self.keywords,
+            &self.replacements,
+            &self.single_region,
+        ));
     }
 
     /// 把当前转换结果作为一条「手动录入」注单加入列表并选中。
@@ -11822,8 +11856,33 @@ fn safe_convert(
     settings: &KeywordSettings,
     replacements: &[Rule],
 ) -> ConvertOutput {
+    safe_convert_impl(text, settings, replacements, convert::Region::Macau)
+}
+
+/// 指定默认地区（单条录入页的地区下拉框）。地区作为参数传入，不拼进正文，
+/// 否则会与原文里的地区头行被当成整段多地区声明。
+fn safe_convert_with_region(
+    text: &str,
+    settings: &KeywordSettings,
+    replacements: &[Rule],
+    region: &str,
+) -> ConvertOutput {
+    safe_convert_impl(
+        text,
+        settings,
+        replacements,
+        convert::region_from_name(region),
+    )
+}
+
+fn safe_convert_impl(
+    text: &str,
+    settings: &KeywordSettings,
+    replacements: &[Rule],
+    default_region: convert::Region,
+) -> ConvertOutput {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        convert::convert_with_replacements(text, settings, replacements)
+        convert::convert_with_default_region(text, settings, replacements, default_region)
     })) {
         Ok(out) => out,
         Err(_) => {

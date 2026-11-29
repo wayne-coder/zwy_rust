@@ -27,17 +27,33 @@ use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 /// CF_DIB：剪贴板里的设备无关位图（PrintScreen / 截图工具常见）。
 const CF_DIB: u32 = 8;
 
-struct Bitmap {
-    width: u32,
-    height: u32,
+pub(crate) struct Bitmap {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     /// RGBA8，逐像素 4 字节，alpha 已合成为不透明。
-    rgba: Vec<u8>,
+    pub(crate) rgba: Vec<u8>,
 }
 
 /// 读取剪贴板图片并识别成文字。必须在后台线程调用（会阻塞）。
+///
+/// 优先用 PaddleOCR（模型目录里有 det/rec/onnxruntime 时），失败或没装模型
+/// 就回退 Windows 自带 OCR，保证「识别图片」永远可用。
 pub fn recognize_clipboard() -> Result<String, String> {
     let bitmap = read_clipboard_bitmap()?;
-    recognize_bitmap(&bitmap)
+    if crate::paddle_ocr::available() {
+        match crate::paddle_ocr::recognize(&bitmap) {
+            Ok(text) => {
+                let text = compact_cjk_spaces(&text);
+                if !text.is_empty() {
+                    return Ok(text);
+                }
+            }
+            Err(_) => {
+                // 模型/运行库异常时不让用户卡死：继续走系统 OCR。
+            }
+        }
+    }
+    recognize_bitmap(&preprocess(bitmap))
 }
 
 fn recognize_bitmap(bitmap: &Bitmap) -> Result<String, String> {
@@ -445,16 +461,16 @@ fn read_clipboard_bitmap() -> Result<Bitmap, String> {
         if let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
             let img = img.into_rgba8();
             let (w, h) = img.dimensions();
-            return Ok(preprocess(Bitmap {
+            return Ok(Bitmap {
                 width: w,
                 height: h,
                 rgba: normalize_alpha(img.into_raw()),
-            }));
+            });
         }
     }
     if let Some(bytes) = clipboard_bytes(CF_DIB) {
         if let Some(bmp) = decode_dib(&bytes) {
-            return Ok(preprocess(bmp));
+            return Ok(bmp);
         }
     }
     Err("剪贴板里没有图片，请先复制或截图".to_string())

@@ -20,6 +20,7 @@ mod messages;
 mod model;
 mod ocr;
 mod odds;
+mod paddle_ocr;
 mod reconcile;
 mod reference;
 mod replacements;
@@ -61,6 +62,69 @@ fn install_panic_log() {
         }
         default(info);
     }));
+}
+
+/// GUI 子系统下 stdout 不可靠：同时写一份到临时目录，命令行/脚本也能看。
+fn write_cli_report(name: &str, text: &str) {
+    let out = std::env::temp_dir().join("WechatViewer").join(name);
+    if let Some(dir) = out.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&out, text);
+}
+
+fn ocr_status_report() -> String {
+    use std::fmt::Write as _;
+    let st = paddle_ocr::status();
+    let yes = |ok: bool| if ok { "有" } else { "缺" };
+    let mut s = String::new();
+    let _ = writeln!(s, "PaddleOCR 状态");
+    let _ = writeln!(s, "模型目录：{}", st.dir.display());
+    let _ = writeln!(s, "检测模型 det.onnx：{}", yes(st.det));
+    let _ = writeln!(s, "识别模型 rec.onnx：{}", yes(st.rec));
+    match &st.dll {
+        Some(p) => {
+            let _ = writeln!(s, "onnxruntime.dll：{}", p.display());
+        }
+        None => {
+            let _ = writeln!(s, "onnxruntime.dll：缺");
+        }
+    }
+    let _ = writeln!(s, "识别字典：{} 字", st.dict_chars);
+    if let Some(classes) = st.classes {
+        let _ = writeln!(s, "识别模型类别数：{classes}");
+    }
+    if let Some(mode) = st.mode {
+        let _ = writeln!(s, "识别模式：{mode}");
+    }
+    if let Some(msg) = &st.message {
+        let _ = writeln!(s, "问题：{msg}");
+    }
+    if !(st.det && st.rec && st.dll.is_some()) {
+        let _ = writeln!(
+            s,
+            "提示：模型不全，识别图片会回退 Windows OCR。把 det.onnx、rec.onnx、\
+             ppocr_keys.txt、onnxruntime.dll 放进上面的模型目录即可启用 PaddleOCR。"
+        );
+    }
+    s
+}
+
+fn ocr_selftest(path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("用法：--ocr-selftest <图片路径>".to_string());
+    }
+    let img = image::open(path)
+        .map_err(|e| format!("读取图片 {path} 失败：{e}"))?
+        .into_rgba8();
+    let (width, height) = img.dimensions();
+    let bitmap = ocr::Bitmap {
+        width,
+        height,
+        rgba: img.into_raw(),
+    };
+    let text = paddle_ocr::recognize(&bitmap)?;
+    Ok(text)
 }
 
 fn main() -> eframe::Result {
@@ -132,6 +196,47 @@ fn main() -> eframe::Result {
             }
             Err(e) => {
                 eprintln!("导出字典失败：{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // 查看 PaddleOCR 的模型/字典/运行库状态，方便确认有没有装好。
+    if argv.iter().any(|a| a == "--ocr-status") {
+        let report = ocr_status_report();
+        write_cli_report("ocr_status.txt", &report);
+        println!("{report}");
+        return Ok(());
+    }
+
+    // 识别当前剪贴板图片（和界面上的「识别图片」同一条路径）。
+    if argv.iter().any(|a| a == "--ocr-clipboard") {
+        match ocr::recognize_clipboard() {
+            Ok(text) => {
+                write_cli_report("ocr_clipboard.txt", &text);
+                println!("{text}");
+                return Ok(());
+            }
+            Err(e) => {
+                write_cli_report("ocr_clipboard.txt", &format!("识别失败：{e}"));
+                eprintln!("识别失败：{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // 用指定图片跑一遍 PaddleOCR，验证模型和字典是否匹配。
+    if let Some(i) = argv.iter().position(|a| a == "--ocr-selftest") {
+        let path = argv.get(i + 1).cloned().unwrap_or_default();
+        match ocr_selftest(&path) {
+            Ok(text) => {
+                write_cli_report("ocr_selftest.txt", &text);
+                println!("{text}");
+                return Ok(());
+            }
+            Err(e) => {
+                write_cli_report("ocr_selftest.txt", &format!("PaddleOCR 识别失败：{e}"));
+                eprintln!("PaddleOCR 识别失败：{e}");
                 std::process::exit(1);
             }
         }

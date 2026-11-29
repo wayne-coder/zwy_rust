@@ -3,9 +3,14 @@
 目标是微调 PP-OCRv4 的中文识别模型（rec），让它专门擅长识别注单文本：数字、金额、
 玩法词、生肖、符号。训练完成后导出 ONNX，由程序离线调用；模型缺失时仍回退 Windows OCR。
 
-> 数据量参考官方微调文档：**不换字典约 5000 行样本**；换自定义小字典需要更多，
-> 官方明确「不建议」换字典。所以建议先用**官方中文字典**微调，字符限定交给程序里的
-> 词库纠错；等数据量足够（5000+ 行）再考虑小字典专模。
+> **当前状态**：程序的 PaddleOCR 推理已经接好（`src/paddle_ocr.rs`）。还没有专属模型时，
+> 放入官方 PP-OCRv4 det/rec + 本程序导出的小字典即可运行——程序会用内嵌官方字典做
+> 映射，只允许输出小字典里的字。专属模型训练好后替换 `rec.onnx` 即可切到直连模式。
+
+> **本项目采用方案 B（本程序导出的限定小字典）**：先用官方模型 + 约束解码跑起来，
+> 收集到 1000 行以上样本后再微调专属 rec，替换 `rec.onnx` 自动切到直连模式。
+> 数据量参考官方微调文档：不换字典约 5000 行；换自定义小字典会重建分类头，
+> 建议样本更多一些（目标 5000 行），从 1000 行起步先跑通全流程。
 
 ## 目录约定
 
@@ -50,9 +55,9 @@ python PPOCRLabel/PPOCRLabel.py
 
 ## 3. 字典
 
-- **方案 A（推荐先做）**：不换字典，直接用官方 `ppocr/utils/ppocr_keys_v1.txt`。
-  预训练分类头不用重建，最稳；输出字符不限，但后处理纠错会按词库收敛。
-- **方案 B（字符限定模型）**：用本程序导出的小字典，只能输出词库内的字符。
+- **方案 A（不换字典）**：直接用官方 `ppocr/utils/ppocr_keys_v1.txt`。预训练分类头
+  不用重建，最稳；输出字符不限，但后处理纠错会按词库收敛。
+- **方案 B（字符限定模型，本项目采用）**：用本程序导出的小字典，只能输出词库内的字符。
 
 导出小字典（字符集 = 当前关键词设置 + 生肖 + 数字符号）：
 
@@ -60,9 +65,9 @@ python PPOCRLabel/PPOCRLabel.py
 小掌柜.exe --export-ocr-dict ppocr_keys.txt
 ```
 
-训练与推理必须使用**同一份字典**；以后改了关键词词表，要重新导出并重新训练，
-或者沿用官方字典。方案 B 会改变分类头维度，预训练模型的输出层会被重新初始化
-（日志里出现 shape 不匹配是正常的），因此需要更多样本。
+训练与推理必须使用**同一份字典**；以后改了关键词词表，要重新导出并重新训练。
+方案 B 会改变分类头维度，预训练模型的输出层会被重新初始化（日志里出现 shape
+不匹配是正常的），因此需要更多样本。程序对这两种情况都能自动识别（见第 7 节）。
 
 ## 4. 准备数据集
 
@@ -70,7 +75,7 @@ python PPOCRLabel/PPOCRLabel.py
 python training/prepare_rec_dataset.py \
   --input <PPOCRLabel 导出目录> \
   --out training/train_data \
-  --dict ppocr_keys.txt        # 方案 A 不传 --dict
+  --dict ppocr_keys.txt        # 方案 B（本项目）；方案 A 不传 --dict
 ```
 
 脚本会：
@@ -100,7 +105,7 @@ python tools/train.py -c configs/rec/PP-OCRv4/ch_PP-OCRv4_rec_hgnet.yml \
      Eval.loader.batch_size_per_card=32
 ```
 
-方案 B 再追加：
+本项目（方案 B）再追加：
 
 ```bash
      Global.character_dict_path=/abs/path/training/ppocr_keys.txt
@@ -131,21 +136,62 @@ paddle2onnx --model_dir /abs/path/training/inference/rec \
 https://paddleocr.bj.bcebos.com/PP-OCRv4/chinese/ch_PP-OCRv4_det_infer.tar
 ```
 
-## 7. 程序接入（模型就绪后实现）
+## 7. 程序接入（已实现）
 
 模型目录约定：
 
 ```
 %LOCALAPPDATA%\WechatViewer\paddleocr\
-  det.onnx
-  rec.onnx
-  ppocr_keys.txt      （方案 B 的字典；方案 A 用官方字典也放这里）
+  det.onnx            官方 PP-OCRv4 det（不需要微调）
+  rec.onnx            官方 rec，或用自己的字典微调的 rec
+  ppocr_keys.txt      识别字典；缺失时程序按当前关键词自动生成（方案 B）
+  onnxruntime.dll     ONNX Runtime 1.19.x（也可以放在 exe 同目录）
 ```
 
-程序检测到目录完整时使用 PaddleOCR，否则回退 Windows OCR。推理库二选一：
+程序启动识别时检测目录：模型齐全就用 PaddleOCR，缺模型/加载失败自动回退
+Windows OCR。推理用 `ort`（`load-dynamic` 动态加载 `onnxruntime.dll`），
+不需要 C 编译器，exe 仍是单文件；DLL 是额外的运行库。
 
-- `tract`（纯 Rust）：保持单文件 exe，编译慢，需确认模型算子支持；
-- `ort` + onnxruntime.dll：跑得快、兼容性好，但要多带一个 DLL（或首次运行释放）。
+### 字典与模型如何匹配
+
+| rec.onnx 输出类别数 | 程序行为 |
+| --- | --- |
+| 字典字数 + 2（有空格类）或 +1（无空格） | **字典直连**：按字典下标解码，适合用本程序字典微调的专属模型 |
+| 6625（官方中文 PP-OCRv4） | **官方模型 + 小字典约束**：内嵌官方字典做类别映射，只允许输出 `ppocr_keys.txt` 里的字 |
+| 其他 | 报错并回退 Windows OCR，避免输出乱码 |
+
+因此**现在就可以先用官方 rec + 小字典跑起来**（约束解码）；等专属模型训练好，
+把 `rec.onnx` 换成新模型、`ppocr_keys.txt` 保持训练时那份，程序会自动切到
+「字典直连」，准确率更高。训练时 `Global.character_dict_path` 必须指向
+`--export-ocr-dict` 导出的同一份文件，且 `use_space_char` 与导出时保持一致
+（当前导出不含空格，按 `use_space_char=true` 训练即可，类别数 = 字数 + 2）。
+
+### 自检命令
+
+```bash
+# 查看模型/字典/DLL 状态和当前解码模式
+小掌柜.exe --ocr-status
+
+# 用一张图片直接跑 PaddleOCR（不需要开界面）
+小掌柜.exe --ocr-selftest 截图.png
+
+# 识别当前剪贴板图片（与界面「识别图片」同一条路径）
+小掌柜.exe --ocr-clipboard
+
+# 改了关键词后重新导出小字典（训练和推理要共用）
+小掌柜.exe --export-ocr-dict "%LOCALAPPDATA%\WechatViewer\paddleocr\ppocr_keys.txt"
+```
+
+> 约束解码会**丢弃小字典之外的字**（例如昵称里的生僻字）。这是刻意的：
+> 注单解析只关心玩法词、生肖、数字和金额。如果昵称也需要保留，改用官方字典
+> （把 `ppocr_keys.txt` 换成官方 `ppocr_keys_v1.txt`），或等专属模型后用直连模式。
+
+第三方组件（均不随仓库提交）：
+
+- ONNX Runtime 1.19.x：Microsoft，MIT；
+- PP-OCRv4 检测/识别模型：PaddlePaddle，Apache-2.0；
+- 官方中文字典 `ppocr_keys_v1.txt`：PaddleOCR，Apache-2.0（已内嵌为
+  `assets/ppocr_keys_official.txt`，仅用于把模型类别映射到小字典）。
 
 ## 8. 常见问题
 
