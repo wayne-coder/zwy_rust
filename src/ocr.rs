@@ -262,11 +262,12 @@ fn percentile(hist: &[u64; 256], n: usize, p: f32) -> u8 {
 ///
 /// 只做「不会猜错」的三类修正：
 /// 1. 全角字母 / 数字 → 半角；
-/// 2. 数字串里被认成字母的字符（`1OO` → `100`、`S00` → `500`）；
+/// 2. 数字串里被认成字母的字符（`1S0` → `150`、`S00` → `500`）；
 /// 3. 汉字片段与词库里的玩法 / 生肖 / 标记词只差一个字，且那个字是常见的
 ///    字形易混字（如 `待码`→`特码`、`三申三`→`三中三`）。
 ///
-/// 有歧义（同时能匹配到两个词）就不改，留给转换器标存疑。
+/// 有歧义（同时能匹配到两个词）就不改，留给转换器标存疑。字母 `O` 特意不在这里
+/// 改成 `0`：它到底是数字 0 还是字母需要人工确认，转换阶段会按 0 计算并标存疑。
 pub fn correct_text(text: &str, vocab: &HashSet<String>) -> (String, usize) {
     let mut changed = 0usize;
     let lines: Vec<String> = text
@@ -377,9 +378,12 @@ fn to_halfwidth(c: char) -> char {
 }
 
 /// 数字上下文里容易认错的字母 → 数字；不认识的字符原样返回。
+///
+/// 字母 `O` 不在这里改：它可能是数字 0，需要人工确认，转换阶段会按 0 处理
+/// 并标存疑，所以保留原样。
 fn ascii_digit_fix(c: char) -> char {
     match c {
-        'O' | 'o' | 'Q' => '0',
+        'Q' => '0',
         'I' | 'l' => '1',
         'S' | 's' => '5',
         'B' => '8',
@@ -789,9 +793,13 @@ mod tests {
     #[test]
     fn fixes_digit_and_fullwidth_confusions() {
         let vocab = HashSet::new();
+        let (text, changed) = correct_text("三中三各１S0元", &vocab);
+        assert_eq!(text, "三中三各150元");
+        assert_eq!(changed, 1);
+        // 字母 O 不在识别阶段改成 0：留给转换阶段按 0 处理并标存疑。
         let (text, changed) = correct_text("三中三各１OO元", &vocab);
-        assert_eq!(text, "三中三各100元");
-        assert_eq!(changed, 2);
+        assert_eq!(text, "三中三各1OO元");
+        assert_eq!(changed, 0);
     }
 
     #[test]

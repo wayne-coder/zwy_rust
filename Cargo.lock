@@ -4552,7 +4552,7 @@ dependencies = [
 
 [[package]]
 name = "wechat_viewer"
-version = "1.1.1"
+version = "2.1.2"
 dependencies = [
  "ab_glyph",
  "aes",

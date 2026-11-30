@@ -5,8 +5,9 @@
 //! - `GET  /api/v1/account`  `Authorization: Bearer <token>` → `{account}`
 //! - `POST /api/v1/password` `{oldPassword, newPassword}`（Bearer）→ `{token, account}`
 //!
-//! 令牌**只在内存**，不落盘；「记住密码」存 `%LOCALAPPDATA%\WechatViewer\.auth-remember`。
-//! 服务端地址：`<exe>/ZWY_Data/server.json` → `%LOCALAPPDATA%\WechatViewer\server.json`
+//! 令牌**只在内存**，不落盘；「记住密码」存 `<exe>/XZG_Data/.auth-remember`
+//! （exe 同级不可写时退回 `%LOCALAPPDATA%\WechatViewer`）。
+//! 服务端地址：`<exe>/ZWY_Data/server.json` → `<exe>/XZG_Data/server.json`
 //! → 内置默认（与参考项目同一个地址）。
 //!
 //! 心跳：每 60 秒 `GET /api/v1/account`。只有服务器**明确**说令牌失效（401/403）才清
@@ -147,7 +148,7 @@ impl Auth {
 
     /// 登录页预填内容：(账号, 密码, 是否记住)。
     pub fn remembered(&self) -> (String, String, bool) {
-        let Ok(raw) = fs::read_to_string(remember_path()) else {
+        let Some(raw) = crate::app_data::read_text(&remember_path()) else {
             return (String::new(), String::new(), false);
         };
         let Ok(v) = serde_json::from_str::<Value>(&raw) else {
@@ -525,10 +526,7 @@ fn machine_client_id() -> String {
 // ── 服务端地址 ───────────────────────────────────────────────────────────
 
 fn data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("WechatViewer")
+    crate::app_data::dir().to_path_buf()
 }
 
 fn remember_path() -> PathBuf {
@@ -544,7 +542,7 @@ fn resolve_server_url() -> String {
     }
     candidates.push(data_dir().join("server.json"));
     for path in candidates {
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Some(raw) = crate::app_data::read_text(&path) else {
             continue;
         };
         let Ok(v) = serde_json::from_str::<Value>(&raw) else {
@@ -572,12 +570,7 @@ fn write_remembered(username: &str, password: &str, remember: bool) {
         "password": password,
         "savedAt": now_ms(),
     });
-    let _ = fs::create_dir_all(data_dir());
-    let path = remember_path();
-    let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, raw.to_string()).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-    }
+    crate::app_data::save_text(&remember_path(), &raw.to_string());
 }
 
 fn clear_remembered() {

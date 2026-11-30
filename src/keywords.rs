@@ -1,13 +1,11 @@
 //! 关键词设置：玩法识别、金额识别、区域与其他。
 //!
 //! 字段与默认值照搬 `zwy_wails_v1` 设置页的三块内容；另附「生肖生僻字映射」。
-//! 修改后保存到 `%LOCALAPPDATA%\WechatViewer\keywords.txt`，转换器每次读取当前设置。
+//! 修改后保存到 `<exe>\XZG_Data\keywords.txt`，转换器每次读取当前设置。
 //!
 //! 三块设置共用一个关键词命名空间：同一个词不能同时出现在两个组里。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -380,14 +378,11 @@ impl KeywordSettings {
 const MAGIC: &str = "wxv-keywords\t1";
 
 fn store_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("WechatViewer").join("keywords.txt")
+    crate::app_data::path("keywords.txt")
 }
 
 pub fn load() -> KeywordSettings {
-    let Ok(text) = fs::read_to_string(store_path()) else {
+    let Some(text) = crate::app_data::read_text(&store_path()) else {
         // 首次运行 / 换电脑：直接用编译进 exe 的默认配置。
         return KeywordSettings::default();
     };
@@ -398,15 +393,7 @@ pub fn load() -> KeywordSettings {
 }
 
 pub fn save(settings: &KeywordSettings) {
-    let path = store_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("txt.tmp");
-    if fs::write(&tmp, serialize(settings)).is_err() {
-        return;
-    }
-    let _ = fs::rename(&tmp, &path);
+    crate::app_data::save_text(&store_path(), &serialize(settings));
 }
 
 pub fn serialize(settings: &KeywordSettings) -> String {

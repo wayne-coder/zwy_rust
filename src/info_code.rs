@@ -5,8 +5,6 @@
 //! 「信息码」和「注单」对同一个组合的理解完全一致。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 use crate::convert::{self, BetItem, ConvertOutput};
@@ -411,14 +409,11 @@ pub fn build_lines(
 const MAGIC: &str = "wxv-infocode\t1";
 
 fn store_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("WechatViewer").join("info_codes.txt")
+    crate::app_data::path("info_codes.txt")
 }
 
 pub fn load() -> Vec<InfoCodeEntry> {
-    let Ok(text) = fs::read_to_string(store_path()) else {
+    let Some(text) = crate::app_data::read_text(&store_path()) else {
         return Vec::new();
     };
     if !text.starts_with(MAGIC) {
@@ -440,10 +435,6 @@ pub fn load() -> Vec<InfoCodeEntry> {
 }
 
 pub fn save(entries: &[InfoCodeEntry]) {
-    let path = store_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
     let mut out = String::from(MAGIC);
     out.push('\n');
     for e in entries {
@@ -452,10 +443,7 @@ pub fn save(entries: &[InfoCodeEntry]) {
         out.push_str(&e.at.to_string());
         out.push('\n');
     }
-    let tmp = path.with_extension("txt.tmp");
-    if fs::write(&tmp, out).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-    }
+    crate::app_data::save_text(&store_path(), &out);
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! PaddleOCR 离线识别：PP-OCRv4 检测 + 识别，ONNX Runtime 推理。
 //!
-//! 模型目录（默认 `%LOCALAPPDATA%\WechatViewer\paddleocr\`）：
+//! 模型目录（默认 `<exe>/XZG_Data/paddleocr/`，也认 exe 同级的 `paddleocr/`
+//! 和旧版 `%LOCALAPPDATA%\WechatViewer\paddleocr\`）：
 //!
 //! ```text
 //! det.onnx            文本检测（官方 PP-OCRv4 det 即可）
@@ -42,30 +43,36 @@ const REC_MAX_WIDTH: usize = 4000;
 /// 与 PaddleOCR 的 `drop_score` 一致：整行平均置信度低于它就不输出。
 const DROP_SCORE: f32 = 0.5;
 
-/// OCR 模型目录：优先 `%LOCALAPPDATA%\WechatViewer\paddleocr`，也认 exe 同级的
-/// `paddleocr` 目录（便携使用）。
+/// OCR 模型目录：优先 `<exe>/XZG_Data/paddleocr`，也认 exe 同级的
+/// `paddleocr` 目录和旧版 `%LOCALAPPDATA%\WechatViewer\paddleocr`。
 pub fn model_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("WECHAT_VIEWER_PADDLE_DIR") {
         return PathBuf::from(dir);
     }
     let data = app_data_dir().join("paddleocr");
-    if data.join("det.onnx").is_file() || data.join("rec.onnx").is_file() {
+    if has_models(&data) {
         return data;
     }
     if let Some(exe) = exe_dir() {
         let beside = exe.join("paddleocr");
-        if beside.join("det.onnx").is_file() || beside.join("rec.onnx").is_file() {
+        if has_models(&beside) {
             return beside;
         }
+    }
+    // 从旧版本升级：模型还留在 LOCALAPPDATA 时继续可用。
+    let legacy = crate::app_data::legacy_dir().join("paddleocr");
+    if legacy != data && has_models(&legacy) {
+        return legacy;
     }
     data
 }
 
+fn has_models(dir: &Path) -> bool {
+    dir.join("det.onnx").is_file() || dir.join("rec.onnx").is_file()
+}
+
 fn app_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("WechatViewer")
+    crate::app_data::dir().to_path_buf()
 }
 
 fn exe_dir() -> Option<PathBuf> {
@@ -85,6 +92,9 @@ fn find_dll(dir: &Path) -> Option<PathBuf> {
         candidates.push(exe.join("paddleocr").join("onnxruntime.dll"));
     }
     candidates.push(app_data_dir().join("onnxruntime.dll"));
+    let legacy = crate::app_data::legacy_dir();
+    candidates.push(legacy.join("onnxruntime.dll"));
+    candidates.push(legacy.join("paddleocr").join("onnxruntime.dll"));
     candidates.into_iter().find(|p| p.is_file())
 }
 

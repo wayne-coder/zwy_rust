@@ -1,6 +1,6 @@
 //! 会员分组持久化：把「联系人 / 群成员」的 username 组合存到本地。
 //!
-//! 存储位置与密钥缓存一致：`%LOCALAPPDATA%\WechatViewer\groups.txt`。
+//! 存储位置与密钥缓存一致：`<exe>\XZG_Data\groups.txt`。
 //! 文本格式（制表符分隔，一行一条）：
 //!
 //! ```text
@@ -13,38 +13,36 @@
 //! 读取时忽略未知行与损坏行（旧版本写过的 `chat` 整群行也会被忽略）；
 //! 写入先落临时文件再替换，避免中断留下半个文件。
 
-use std::env;
-use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::model::MemberGroup;
 
 const MAGIC: &str = "wxv-groups\t1";
 
+/// 最近一次写盘是否失败（退出时再补存一次）。
+static PENDING: AtomicBool = AtomicBool::new(false);
+
 fn store_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("WechatViewer").join("groups.txt")
+    crate::app_data::path("groups.txt")
 }
 
 pub fn load() -> Vec<MemberGroup> {
-    let Ok(text) = fs::read_to_string(store_path()) else {
+    let Some(text) = crate::app_data::read_text(&store_path()) else {
         return Vec::new();
     };
     parse(&text)
 }
 
-pub fn save(groups: &[MemberGroup]) {
-    let path = store_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("txt.tmp");
-    if fs::write(&tmp, serialize(groups)).is_err() {
-        return;
-    }
-    let _ = fs::rename(&tmp, &path);
+pub fn save(groups: &[MemberGroup]) -> bool {
+    let ok = crate::app_data::save_text(&store_path(), &serialize(groups));
+    PENDING.store(!ok, Ordering::Relaxed);
+    ok
+}
+
+/// 上一次保存是否没写成功（例如文件被杀软占用）。退出前可再试一次。
+pub fn has_pending() -> bool {
+    PENDING.load(Ordering::Relaxed)
 }
 
 pub fn serialize(groups: &[MemberGroup]) -> String {
@@ -164,6 +162,7 @@ mod tests {
             content: "x".into(),
             time: "20:00".into(),
             sort: 1,
+            local_id: 0,
             chat: chat.into(),
             sender: sender.into(),
             link_url: None,

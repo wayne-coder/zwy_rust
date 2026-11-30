@@ -2,7 +2,7 @@
 //! `zwy_wails_v1` 的小码减额表（`entry.xiaoMaStakeOffsets`）一致。
 //!
 //! 减额值：正 = 减额，负 = 加额。行键为 `地区|玩法|组合`，组合形如 `01-02-03`。
-//! 减额表与减额记录存在 `%LOCALAPPDATA%\WechatViewer\xiaoma_offsets.txt`，
+//! 减额表与减额记录存在 `<exe>\XZG_Data\xiaoma_offsets.txt`，
 //! 不修改微信数据库。
 //!
 //! 文本格式（制表符分隔，文本字段里的 `\`、制表符、换行已转义）：
@@ -14,8 +14,6 @@
 //! ```
 
 use std::collections::{BTreeMap, HashSet};
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 use crate::risk::XiaoMaRow;
@@ -54,10 +52,7 @@ pub fn key_of(row: &XiaoMaRow) -> String {
 }
 
 fn store_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("WechatViewer").join("xiaoma_offsets.txt")
+    crate::app_data::path("xiaoma_offsets.txt")
 }
 
 fn now() -> String {
@@ -77,21 +72,13 @@ fn add_into(offsets: &mut OffsetMap, delta: &OffsetMap) {
 
 impl Store {
     pub fn load() -> Self {
-        fs::read_to_string(store_path())
+        crate::app_data::read_text(&store_path())
             .map(|text| parse(&text))
             .unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let path = store_path();
-        if let Some(dir) = path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("txt.tmp");
-        if fs::write(&tmp, serialize(self)).is_err() {
-            return;
-        }
-        let _ = fs::rename(&tmp, &path);
+        crate::app_data::save_text(&store_path(), &serialize(self));
     }
 
     /// 写入一笔减额。`delta` 里为 0 的键不写；全为 0 时什么都不记。

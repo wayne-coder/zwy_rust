@@ -4,10 +4,8 @@
 //! 对应群里常见的报名/占位消息）。链接类型的注单不走这里——它们固定只进
 //! 引用列表，见 `ui::fill_orders`。
 //!
-//! 存储：`%LOCALAPPDATA%\WechatViewer\reference_filter.txt`
+//! 存储：`<exe>\XZG_Data\reference_filter.txt`
 
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 const MAGIC: &str = "wxv-reference-filter\t1";
@@ -51,29 +49,18 @@ impl Filter {
 }
 
 fn store_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("WechatViewer").join("reference_filter.txt")
+    crate::app_data::path("reference_filter.txt")
 }
 
 pub fn load() -> Filter {
-    let Ok(text) = fs::read_to_string(store_path()) else {
+    let Some(text) = crate::app_data::read_text(&store_path()) else {
         return Filter::default();
     };
     parse(&text)
 }
 
 pub fn save(filter: &Filter) {
-    let path = store_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("txt.tmp");
-    if fs::write(&tmp, serialize(filter)).is_err() {
-        return;
-    }
-    let _ = fs::rename(&tmp, &path);
+    crate::app_data::save_text(&store_path(), &serialize(filter));
 }
 
 fn serialize(filter: &Filter) -> String {

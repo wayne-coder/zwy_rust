@@ -1,7 +1,7 @@
 //! 「替换词」：转换前把 A 词替换成 B 词。
 //!
 //! 例如把常写错的 `复试` 替换为 `复式`，或把某些方言写法换成标准玩法词。
-//! 规则保存在 `%LOCALAPPDATA%\WechatViewer\replacements.txt`，按添加顺序逐条替换。
+//! 规则保存在 `<exe>\XZG_Data\replacements.txt`，按添加顺序逐条替换。
 //!
 //! 文本格式（制表符分隔，内容里的特殊字符已转义）：
 //!
@@ -10,8 +10,6 @@
 //! rule	复试	复式
 //! ```
 
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 pub type Rule = (String, String);
@@ -22,14 +20,11 @@ const MAGIC: &str = "wxv-replace\t1";
 const DEFAULT_REPLACEMENTS: &str = include_str!("defaults/replacements.txt");
 
 fn store_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("WechatViewer").join("replacements.txt")
+    crate::app_data::path("replacements.txt")
 }
 
 pub fn load() -> Vec<Rule> {
-    let Ok(text) = fs::read_to_string(store_path()) else {
+    let Some(text) = crate::app_data::read_text(&store_path()) else {
         return default_rules();
     };
     if !text.starts_with(MAGIC) {
@@ -44,15 +39,7 @@ pub fn default_rules() -> Vec<Rule> {
 }
 
 pub fn save(rules: &[Rule]) {
-    let path = store_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("txt.tmp");
-    if fs::write(&tmp, serialize(rules)).is_err() {
-        return;
-    }
-    let _ = fs::rename(&tmp, &path);
+    crate::app_data::save_text(&store_path(), &serialize(rules));
 }
 
 pub fn serialize(rules: &[Rule]) -> String {

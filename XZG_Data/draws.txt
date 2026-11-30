@@ -1,0 +1,2 @@
+wxv-draws	1
+draw	macau	8,15,19,33,37,6,43

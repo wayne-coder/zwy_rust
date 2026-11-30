@@ -4,7 +4,7 @@
 //! 老澳门三份，玩法字段与参考项目 `zwy_wails_v1` 的 `OddsSettings` 对齐
 //! （本程序未实现的「带砍」等玩法不在此列）。
 //!
-//! 存储位置：`%LOCALAPPDATA%\WechatViewer\odds.txt`，一行一个「对象 + 地区」：
+//! 存储位置：`<exe>\XZG_Data\odds.txt`，一行一个「对象 + 地区」：
 //!
 //! ```text
 //! wxv-odds	1
@@ -16,8 +16,6 @@
 //! 读取时缺字段一律回落到默认值，未知字段与损坏行忽略。
 
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 const MAGIC: &str = "wxv-odds\t1";
@@ -225,12 +223,6 @@ impl OwnedMask {
     pub fn any(&self) -> bool {
         self.owned.iter().any(|b| *b)
     }
-
-    pub fn clear(&mut self) {
-        for b in &mut self.owned {
-            *b = false;
-        }
-    }
 }
 
 fn default_masks() -> [OwnedMask; 3] {
@@ -387,10 +379,7 @@ pub fn region_index(lottery: &str) -> usize {
 pub const REGION_LABELS: [&str; 3] = ["澳门", "香港", "老澳门"];
 
 fn store_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("WechatViewer").join("odds.txt")
+    crate::app_data::path("odds.txt")
 }
 
 fn clean_name(name: &str) -> String {
@@ -398,22 +387,14 @@ fn clean_name(name: &str) -> String {
 }
 
 pub fn load() -> OddsConfig {
-    let Ok(text) = fs::read_to_string(store_path()) else {
+    let Some(text) = crate::app_data::read_text(&store_path()) else {
         return OddsConfig::default();
     };
     parse(&text)
 }
 
-pub fn save(config: &OddsConfig) {
-    let path = store_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("txt.tmp");
-    if fs::write(&tmp, serialize(config)).is_err() {
-        return;
-    }
-    let _ = fs::rename(&tmp, &path);
+pub fn save(config: &OddsConfig) -> bool {
+    crate::app_data::save_text(&store_path(), &serialize(config))
 }
 
 fn write_set(
@@ -641,6 +622,38 @@ mod tests {
                 .value("two_in_two"),
             66.0
         );
+    }
+
+    /// 「复制到其他会员」：把来源对象的生效值写进目标会员的完整覆盖后，
+    /// 目标会员应立刻按这份值结算，并且能原样存盘 / 读回。
+    #[test]
+    fn copied_effective_values_apply_to_targets() {
+        let mut cfg = OddsConfig::default();
+        cfg.ensure_group("A");
+        for region in 0..3 {
+            if let Some(v) = cfg.groups.get_mut("A").unwrap()[region]
+                .value_mut("two_in_two")
+            {
+                *v = 70.0;
+            }
+            cfg.group_owned.get_mut("A").unwrap()[region].set_owned("two_in_two", true);
+        }
+        let source = [
+            cfg.group_effective(Some("A"), 0),
+            cfg.group_effective(Some("A"), 1),
+            cfg.group_effective(Some("A"), 2),
+        ];
+        let key = "m:g@chatroom:wxid_a";
+        cfg.members.insert(key.to_string(), source);
+        cfg.member_owned.insert(key.to_string(), all_masks());
+
+        let back = parse(&serialize(&cfg));
+        assert_eq!(
+            back.resolve_member(key, "", None, 0).value("two_in_two"),
+            70.0
+        );
+        // 来源分组本身不受影响。
+        assert_eq!(back.resolve("", Some("A"), 0).value("two_in_two"), 70.0);
     }
 
     #[test]

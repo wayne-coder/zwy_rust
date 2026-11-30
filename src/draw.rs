@@ -1,10 +1,8 @@
 //! 开奖号码：澳门 / 香港 / 老澳门，各 6 个平码 + 1 个特码。
 //!
-//! 保存在 `%LOCALAPPDATA%\WechatViewer\draws.txt`；本程序不联网拉开奖，
+//! 保存在 `<exe>\XZG_Data\draws.txt`；本程序不联网拉开奖，
 //! 由「开奖」弹窗手动录入。录完即用于总账 / 明细的对奖计算。
 
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 #[derive(Clone, Default, Debug)]
@@ -39,29 +37,18 @@ impl Draws {
 const MAGIC: &str = "wxv-draws\t1";
 
 fn store_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("WechatViewer").join("draws.txt")
+    crate::app_data::path("draws.txt")
 }
 
 pub fn load() -> Draws {
-    let Ok(text) = fs::read_to_string(store_path()) else {
+    let Some(text) = crate::app_data::read_text(&store_path()) else {
         return Draws::default();
     };
     parse(&text)
 }
 
 pub fn save(draws: &Draws) {
-    let path = store_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("txt.tmp");
-    if fs::write(&tmp, serialize(draws)).is_err() {
-        return;
-    }
-    let _ = fs::rename(&tmp, &path);
+    crate::app_data::save_text(&store_path(), &serialize(draws));
 }
 
 fn serialize(draws: &Draws) -> String {

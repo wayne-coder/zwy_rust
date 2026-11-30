@@ -111,6 +111,10 @@ pub struct MsgRow {
     pub time: String,
     /// 用于排序（sort_seq 毫秒或 create_time*1000）
     pub sort: i64,
+    /// 消息在会话表里的本地自增 id。`sort` 可能重复（同一秒、sort_seq 为 0），
+    /// 本地编辑 / 取消存疑等要按 `(sort, chat, sender, local_id)` 唯一定位一行。
+    /// 手动录入等不在微信库里的行固定为 0（其 sort 由程序保证唯一）。
+    pub local_id: i64,
     /// 会话 username（联系人 wxid 或群 xxx@chatroom）
     pub chat: String,
     /// 发送者 username（清空注单时按会员过滤）

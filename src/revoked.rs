@@ -1,7 +1,7 @@
 //! 已撤回消息的本地记录。
 //!
 //! 收到撤回提示时，尽量找出被撤回的原消息（正文 / 会话 / 发送人 / 时间），
-//! 记到 `%LOCALAPPDATA%\WechatViewer\revoked.txt`；重新导入时据此把原消息
+//! 记到 `<exe>\XZG_Data\revoked.txt`；重新导入时据此把原消息
 //! 过滤掉，不回注单列表。不会修改微信数据库。
 //!
 //! 文本格式（制表符分隔，一行一条；内容里的特殊字符已转义）：
@@ -12,8 +12,6 @@
 //! ```
 
 use std::collections::HashMap;
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 /// (sort, 会话 username, 发送者 username)
@@ -42,29 +40,18 @@ impl RevokedRow {
 const MAGIC: &str = "wxv-revoked\t1";
 
 fn store_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("WechatViewer").join("revoked.txt")
+    crate::app_data::path("revoked.txt")
 }
 
 pub fn load() -> HashMap<RevokeKey, RevokedRow> {
-    let Ok(text) = fs::read_to_string(store_path()) else {
+    let Some(text) = crate::app_data::read_text(&store_path()) else {
         return HashMap::new();
     };
     parse(&text)
 }
 
 pub fn save(rows: &HashMap<RevokeKey, RevokedRow>) {
-    let path = store_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("txt.tmp");
-    if fs::write(&tmp, serialize(rows)).is_err() {
-        return;
-    }
-    let _ = fs::rename(&tmp, &path);
+    crate::app_data::save_text(&store_path(), &serialize(rows));
 }
 
 pub fn serialize(rows: &HashMap<RevokeKey, RevokedRow>) -> String {

@@ -47,6 +47,8 @@ kw	lianXiao3	3连肖
 kw	lianXiao3	3串
 kw	lianXiao3	3连
 kw	lianXiao3	三连
+kw	lianXiao3	3冲关
+kw	lianXiao3	三冲关
 kw	lianXiao4	四冲
 kw	lianXiao4	四肖
 kw	lianXiao4	四连肖
@@ -57,6 +59,8 @@ kw	lianXiao4	4连肖
 kw	lianXiao4	4串
 kw	lianXiao4	4连
 kw	lianXiao4	四连
+kw	lianXiao4	4冲关
+kw	lianXiao4	四冲关
 kw	lianXiao5	五冲
 kw	lianXiao5	五肖
 kw	lianXiao5	五连肖
@@ -67,6 +71,8 @@ kw	lianXiao5	5连肖
 kw	lianXiao5	5串
 kw	lianXiao5	5连
 kw	lianXiao5	五连
+kw	lianXiao5	5冲关
+kw	lianXiao5	五冲关
 kw	lianWei2	二连尾
 kw	lianWei2	2连尾
 kw	lianWei3	三连尾

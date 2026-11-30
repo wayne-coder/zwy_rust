@@ -170,7 +170,7 @@ fn collect(
 
     let mut rows: Vec<MsgRow> = Vec::new();
     // 会话也参与去重：同一成员在不同群聊里的消息必须各自保留。
-    let mut seen: HashSet<(i64, String, String, String)> = HashSet::new();
+    let mut seen: HashSet<(i64, String, String, String, i64)> = HashSet::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut max_sort = since_sort.unwrap_or(req.start_ts.saturating_mul(1000));
     // 撤回提示的独立扫描窗口（不受增量 sort 水位 / 时段结束限制）。
@@ -245,6 +245,7 @@ fn collect(
                     row.chat.clone(),
                     row.sender.clone(),
                     row.content.clone(),
+                    row.local_id,
                 )) {
                     continue;
                 }
@@ -277,6 +278,7 @@ fn collect(
                             row.chat.clone(),
                             row.sender.clone(),
                             row.content.clone(),
+                            row.local_id,
                         )) {
                             continue;
                         }
@@ -531,6 +533,9 @@ fn row_to_msg(
     } else {
         ts.saturating_mul(1000)
     };
+    // 同一秒的多条消息（尤其是 sort_seq 为 0 的库）sort 会相同，必须再带上
+    // 表内自增 local_id，才能把本地编辑 / 取消存疑对应到唯一一条消息。
+    let local_id = r.int(6);
     let nick = if sender.is_empty() {
         "系统".to_string()
     } else {
@@ -546,6 +551,7 @@ fn row_to_msg(
         content,
         time: format_time(ts),
         sort,
+        local_id,
         chat: chat.to_string(),
         sender,
         link_url,

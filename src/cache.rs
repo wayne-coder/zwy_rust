@@ -3,7 +3,6 @@
 //! 微信重新登录会更换数据库密钥，因此缓存只在页 1 HMAC 校验通过时才会被使用；
 //! 缓存让「微信未运行」时也能查看数据（只要密钥未变）。
 
-use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::ptr;
@@ -23,10 +22,7 @@ pub struct CachedKey {
 }
 
 fn cache_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("WechatViewer").join("keys.dat")
+    crate::app_data::path("keys.dat")
 }
 
 fn protect(data: &[u8]) -> Option<Vec<u8>> {
@@ -125,19 +121,10 @@ pub fn save(keys: &[CachedKey]) -> bool {
     let Some(blob) = protect(text.as_bytes()) else {
         return false;
     };
-    let path = cache_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
     let mut file = Vec::with_capacity(MAGIC.len() + blob.len());
     file.extend_from_slice(MAGIC);
     file.extend_from_slice(&blob);
-    // 先写临时文件再替换，避免中断留下半个缓存。
-    let tmp = path.with_extension("dat.tmp");
-    if fs::write(&tmp, &file).is_err() {
-        return false;
-    }
-    fs::rename(&tmp, &path).is_ok()
+    crate::app_data::save_bytes(&cache_path(), &file)
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {

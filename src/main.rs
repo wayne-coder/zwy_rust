@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_data;
 mod auth;
 mod avatars;
 mod bill_image;
@@ -44,7 +45,7 @@ include!(concat!(env!("OUT_DIR"), "/app_icon.rs"));
 fn install_panic_log() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let dir = std::env::temp_dir().join("WechatViewer");
+        let dir = crate::app_data::dir().to_path_buf();
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
@@ -66,7 +67,7 @@ fn install_panic_log() {
 
 /// GUI 子系统下 stdout 不可靠：同时写一份到临时目录，命令行/脚本也能看。
 fn write_cli_report(name: &str, text: &str) {
-    let out = std::env::temp_dir().join("WechatViewer").join(name);
+    let out = crate::app_data::path(name);
     if let Some(dir) = out.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -141,9 +142,7 @@ fn main() -> eframe::Result {
             argv.get(i + 5).and_then(|s| s.parse::<i64>().ok()),
         );
         loader::cleanup_temp();
-        let out = std::env::temp_dir()
-            .join("WechatViewer")
-            .join("import_test.txt");
+        let out = crate::app_data::path("import_test.txt");
         if let Some(dir) = out.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -166,7 +165,7 @@ fn main() -> eframe::Result {
         match result {
             Ok(s) => {
                 // GUI 子系统下 stdout 不可用，写一份到临时目录，便于命令行/脚本查看。
-                let out = std::env::temp_dir().join("WechatViewer").join("selftest.txt");
+                let out = crate::app_data::path("selftest.txt");
                 if let Some(dir) = out.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }

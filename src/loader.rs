@@ -85,7 +85,7 @@ pub fn selftest() -> Result<String, String> {
 
 /// 删除临时目录里的解密明文库（退出/重载时调用）。
 pub fn cleanup_temp() {
-    let dir = std::env::temp_dir().join("WechatViewer").join("work");
+    let dir = crate::app_data::work_dir();
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -458,10 +458,7 @@ fn load(ctx: &egui::Context, tx: &Sender<Msg>) -> Result<AppData, String> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let wxid = locate::wxid_from_account_dir(&account);
-    let workdir = std::env::temp_dir()
-        .join("WechatViewer")
-        .join("work")
-        .join(&account_name);
+    let workdir = crate::app_data::work_dir().join(&account_name);
     fs::create_dir_all(&workdir).map_err(|e| format!("无法创建临时目录: {e}"))?;
 
     rep.status("正在解密联系人数据库…");
