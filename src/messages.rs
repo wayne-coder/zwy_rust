@@ -35,12 +35,6 @@ pub const REVOKE_WINDOW_SECS: i64 = 300;
 /// 增量水位（`sort_seq > last_sort`）取不到它；按时间回看一段才能读到。
 const REVOKE_LOOKBACK_SECS: i64 = 600;
 
-pub enum ImportMsg {
-    Status(String),
-    Done(Box<ImportResult>),
-    Failed(String),
-}
-
 pub enum MonitorMsg {
     Rows(Vec<MsgRow>),
     Status(String),

@@ -146,6 +146,12 @@ PaddleOCR 是可选功能：模型和 `onnxruntime.dll` 放在
 `%LOCALAPPDATA%\WechatViewer\paddleocr\`，缺失时自动回退 Windows OCR。
 模型目录、字典和微调流程见 [training/README.md](training/README.md)。
 
+「识别图片」默认先把截图上传到 `free-oxr.somark.cn`（SoMark OXR）识别，
+失败再走本地 OCR。注意：开启后注单截图会离开本机。如需完全离线，在
+`XZG_Data\ocr.txt` 写 `online=0`。联网结果会先做二次处理（见
+[`src/ocr_post.rs`](src/ocr_post.rs)）：替换固定标记，只保留彩种、
+玩法、生肖、头数、尾数、波色、五行、大小单双、金额前后缀和数字，其余噪声删除。
+
 自定义 exe / 窗口图标：把 `app.ico`、`app.png` 放进 [assets/](assets/) 后重新构建，
 详见 [assets/README.md](assets/README.md)。
 
@@ -160,6 +166,9 @@ PaddleOCR 是可选功能：模型和 `onnxruntime.dll` 放在
 # PaddleOCR 诊断
 .\小掌柜.exe --ocr-status                  # 模型/字典/DLL 状态与解码模式
 .\小掌柜.exe --ocr-selftest 截图.png       # 直接识别一张图片
+.\小掌柜.exe --ocr-bench 标签.txt --model rec.onnx --dict 字典.txt [--out 报告.txt]
+                                           # 用行样本对比识别模型（只跑 rec）
+.\小掌柜.exe --ocr-online-selftest 截图.png # 走联网识别（会真的上传截图）
 .\小掌柜.exe --ocr-clipboard               # 识别当前剪贴板图片（同界面按钮）
 .\小掌柜.exe --export-ocr-dict 字典.txt    # 按当前关键词导出小字典
 ```
@@ -190,7 +199,9 @@ PaddleOCR 是可选功能：模型和 `onnxruntime.dll` 放在
 | `src/locate.rs` | 微信数据目录 / 账号目录定位 |
 | `src/cache.rs` | DPAPI 加密的密钥缓存 |
 | `src/avatars.rs` | 头像解码与 CDN 补拉（WinHTTP） |
-| `src/ocr.rs` | 剪贴板图片读取、Windows OCR、词库纠错、小字典导出 |
+| `src/ocr.rs` | 剪贴板图片读取、Windows OCR、词库纠错、小字典导出、联网识别开关 |
+| `src/oxr_ocr.rs` | 可选联网识别（free-oxr.somark.cn），multipart 上传 + 轮询任务 |
+| `src/ocr_post.rs` | 联网识别结果二次处理：标记替换、属性词 / 数字过滤 |
 | `src/paddle_ocr.rs` | PaddleOCR（PP-OCRv4 det/rec）ONNX 推理，失败回退 Windows OCR |
 | `src/model.rs` | 数据模型 |
 

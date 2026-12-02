@@ -1,0 +1,8 @@
+PaddleOCR 状态
+模型目录：D:\A-Wayen\project\zwy_rust_1\XZG_Data\paddleocr
+检测模型 det.onnx：有
+识别模型 rec.onnx：有
+onnxruntime.dll：D:\A-Wayen\project\zwy_rust_1\XZG_Data\paddleocr\onnxruntime.dll
+识别字典：106 字
+识别模型类别数：108
+识别模式：字典直连

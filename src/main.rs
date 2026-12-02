@@ -20,7 +20,9 @@ mod locate;
 mod messages;
 mod model;
 mod ocr;
+mod ocr_post;
 mod odds;
+mod oxr_ocr;
 mod paddle_ocr;
 mod reconcile;
 mod reference;
@@ -65,6 +67,14 @@ fn install_panic_log() {
     }));
 }
 
+/// 取 `--flag value` 形式参数的值。
+fn flag_value(argv: &[String], flag: &str) -> Option<String> {
+    argv.iter()
+        .position(|a| a == flag)
+        .and_then(|i| argv.get(i + 1))
+        .cloned()
+}
+
 /// GUI 子系统下 stdout 不可靠：同时写一份到临时目录，命令行/脚本也能看。
 fn write_cli_report(name: &str, text: &str) {
     let out = crate::app_data::path(name);
@@ -101,6 +111,15 @@ fn ocr_status_report() -> String {
     if let Some(msg) = &st.message {
         let _ = writeln!(s, "问题：{msg}");
     }
+    let _ = writeln!(
+        s,
+        "联网识别：{}",
+        if ocr::online_enabled() {
+            "开（截图会上传到 free-oxr.somark.cn）"
+        } else {
+            "关（只用本机离线识别）"
+        }
+    );
     if !(st.det && st.rec && st.dll.is_some()) {
         let _ = writeln!(
             s,
@@ -115,17 +134,21 @@ fn ocr_selftest(path: &str) -> Result<String, String> {
     if path.is_empty() {
         return Err("用法：--ocr-selftest <图片路径>".to_string());
     }
+    let bitmap = load_bitmap(path)?;
+    let text = paddle_ocr::recognize(&bitmap)?;
+    Ok(text)
+}
+
+fn load_bitmap(path: &str) -> Result<ocr::Bitmap, String> {
     let img = image::open(path)
         .map_err(|e| format!("读取图片 {path} 失败：{e}"))?
         .into_rgba8();
     let (width, height) = img.dimensions();
-    let bitmap = ocr::Bitmap {
+    Ok(ocr::Bitmap {
         width,
         height,
         rgba: img.into_raw(),
-    };
-    let text = paddle_ocr::recognize(&bitmap)?;
-    Ok(text)
+    })
 }
 
 fn main() -> eframe::Result {
@@ -219,6 +242,74 @@ fn main() -> eframe::Result {
             Err(e) => {
                 write_cli_report("ocr_clipboard.txt", &format!("识别失败：{e}"));
                 eprintln!("识别失败：{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // 用指定图片跑一遍在线识别（会真的上传到 free-oxr.somark.cn）。
+    if let Some(i) = argv.iter().position(|a| a == "--ocr-online-selftest") {
+        let path = argv.get(i + 1).cloned().unwrap_or_default();
+        if path.is_empty() {
+            eprintln!("用法：--ocr-online-selftest <图片路径>");
+            std::process::exit(1);
+        }
+        match load_bitmap(&path).and_then(|b| oxr_ocr::recognize(&b)) {
+            Ok(text) => {
+                write_cli_report("ocr_online_selftest.txt", &text);
+                println!("{text}");
+                return Ok(());
+            }
+            Err(e) => {
+                write_cli_report("ocr_online_selftest.txt", &format!("联网识别失败：{e}"));
+                eprintln!("联网识别失败：{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // 用标签文件对比识别模型：只跑 rec，不跑 det。
+    // 用法：--ocr-bench <labels.txt> --model <rec.onnx> --dict <dict.txt> [--out <报告.txt>]
+    if let Some(i) = argv.iter().position(|a| a == "--ocr-bench") {
+        let labels = argv.get(i + 1).cloned().unwrap_or_default();
+        let (Some(model), Some(dict)) =
+            (flag_value(&argv, "--model"), flag_value(&argv, "--dict"))
+        else {
+            eprintln!(
+                "用法：--ocr-bench <labels.txt> --model <rec.onnx> --dict <dict.txt> [--out <报告.txt>]"
+            );
+            std::process::exit(1);
+        };
+        if labels.is_empty() {
+            eprintln!("缺少标签文件：--ocr-bench <labels.txt>");
+            std::process::exit(1);
+        }
+        let out = flag_value(&argv, "--out")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| app_data::path("ocr_bench.txt"));
+        match paddle_ocr::bench(
+            std::path::Path::new(&labels),
+            std::path::Path::new(&model),
+            std::path::Path::new(&dict),
+        ) {
+            Ok(report) => {
+                if let Some(dir) = out.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let lines_path = out.with_file_name(format!(
+                    "{}.lines.tsv",
+                    out.file_stem()
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default()
+                ));
+                let _ = std::fs::write(&out, &report.summary);
+                let _ = std::fs::write(&lines_path, &report.lines_tsv);
+                println!("{}", report.summary);
+                println!("逐行结果：{}", lines_path.display());
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("对比失败：{e}");
                 std::process::exit(1);
             }
         }

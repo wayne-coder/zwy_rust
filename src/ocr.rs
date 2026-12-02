@@ -1,8 +1,12 @@
-//! 剪贴板截图 → 文字：用 Windows 自带的 OCR 引擎（Windows.Media.Ocr）。
+//! 剪贴板截图 → 文字：联网识别优先，本地 OCR 兜底。
 //!
-//! 不联网、不引入第三方识别服务：读完剪贴板里的图片（PNG 或 DIB），
-//! 转成 BGRA8 的 SoftwareBitmap 交给系统 OCR。识别在后台线程里跑，
-//! 结果由界面线程轮询后填进「原文」编辑框。
+//! 默认先把截图交给 `free-oxr.somark.cn`（见 [`crate::oxr_ocr`]）；联网失败或
+//! 没识别出文字时，再试 PaddleOCR，最后回退 Windows 自带的 OCR 引擎
+//! （Windows.Media.Ocr）。识别在后台线程里跑，结果由界面线程轮询后填进
+//! 「原文」编辑框。
+//!
+//! 联网通道会把截图上传到第三方服务；如需关闭，在
+//! `<exe>/XZG_Data/ocr.txt` 写 `online=0`。
 
 use std::collections::HashSet;
 use std::future::{Future, IntoFuture};
@@ -36,10 +40,36 @@ pub(crate) struct Bitmap {
 
 /// 读取剪贴板图片并识别成文字。必须在后台线程调用（会阻塞）。
 ///
-/// 优先用 PaddleOCR（模型目录里有 det/rec/onnxruntime 时），失败或没装模型
-/// 就回退 Windows 自带 OCR，保证「识别图片」永远可用。
+/// 顺序：
+/// 1. 默认先上传给 `free-oxr.somark.cn`（`ocr.txt` 里 `online=0` 可关闭）；
+/// 2. 待 PaddleOCR 模型齐备时用 PaddleOCR；
+/// 3. 最后回退 Windows 自带 OCR，保证「识别图片」永远可用。
 pub fn recognize_clipboard() -> Result<String, String> {
     let bitmap = read_clipboard_bitmap()?;
+    let mut online_error = None;
+    if online_enabled() {
+        match crate::oxr_ocr::recognize(&bitmap) {
+            Ok(text) => {
+                let text = compact_cjk_spaces(&text);
+                if !text.is_empty() {
+                    return Ok(text);
+                }
+            }
+            // 联网失败不阻塞：继续走本地识别，错误留到本地也失败时才展示。
+            Err(e) => online_error = Some(e),
+        }
+    }
+    match recognize_local(bitmap) {
+        Ok(text) => Ok(text),
+        Err(e) => Err(match online_error {
+            Some(online) => format!("{e}（联网识别也失败：{online}）"),
+            None => e,
+        }),
+    }
+}
+
+/// 本地识别：PaddleOCR → Windows OCR。
+fn recognize_local(bitmap: Bitmap) -> Result<String, String> {
     if crate::paddle_ocr::available() {
         match crate::paddle_ocr::recognize(&bitmap) {
             Ok(text) => {
@@ -54,6 +84,25 @@ pub fn recognize_clipboard() -> Result<String, String> {
         }
     }
     recognize_bitmap(&preprocess(bitmap))
+}
+
+// ── 联网识别开关 ─────────────────────────────────────────────────────────
+
+/// 开关保存在 `<exe>/XZG_Data/ocr.txt`，默认开启（文件不存在或写 `online=0` 才关闭）。
+const ONLINE_SETTING: &str = "ocr.txt";
+
+pub fn online_enabled() -> bool {
+    std::fs::read_to_string(crate::app_data::path(ONLINE_SETTING))
+        .map(|text| parse_online(&text))
+        .unwrap_or(true)
+}
+
+fn parse_online(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim()
+            .strip_prefix("online")
+            .is_some_and(|rest| rest.trim_start_matches([' ', '=', '\t']).trim() == "1")
+    })
 }
 
 fn recognize_bitmap(bitmap: &Bitmap) -> Result<String, String> {
@@ -86,7 +135,7 @@ fn is_cjk(c: char) -> bool {
 
 /// 清理 OCR 文本：Windows OCR 会在汉字之间插空格（「三 中 三」），
 /// 这里把两侧都是汉字的空格删掉；数字、英文字母之间的空格保留。
-fn compact_cjk_spaces(text: &str) -> String {
+pub(crate) fn compact_cjk_spaces(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
     for (i, &c) in chars.iter().enumerate() {
@@ -846,6 +895,14 @@ mod tests {
     fn keeps_spaces_between_non_cjk() {
         assert_eq!(compact_cjk_spaces("abc def 三中三"), "abc def 三中三");
         assert_eq!(compact_cjk_spaces("01 02 03"), "01 02 03");
+    }
+
+    #[test]
+    fn parses_online_setting() {
+        assert!(parse_online("online=1\n"));
+        assert!(parse_online(" online = 1 "));
+        assert!(!parse_online("online=0\n"));
+        assert!(!parse_online(""));
     }
 
     #[test]

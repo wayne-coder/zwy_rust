@@ -248,6 +248,11 @@ fn build_column(
         .iter()
         .filter(|b| b.region == region && list_matches(list, &b.bet.play))
     {
+        // 连肖内容不足本规格的生肖数时（如「三连肖 鼠牛」），列表里组不出任何一行；
+        // 再把金额算进区头合计就会出现「有金额但没有记录」的假象，直接跳过。
+        if list == PanelList::LianXiao && !lian_bet_displayable(&b.bet) {
+            continue;
+        }
         col.total_stake += b.bet.amount.max(0.0) * b.sign();
         col.total_water += water_of(&b.bet, &set) * b.sign();
     }
@@ -446,6 +451,15 @@ fn flat_special_groups(content: &str) -> Vec<(String, Vec<u32>)> {
         out.push((joined_numbers(&direct), direct));
     }
     out
+}
+
+/// 连肖注能否在面板里显示出组合：内容里至少有本规格那么多个不同生肖。
+/// 不足的注（校验会判失败）不进入区头合计，避免「有金额、没记录」。
+fn lian_bet_displayable(bet: &BetItem) -> bool {
+    let Some(size) = parse_lian_size(&bet.play) else {
+        return false;
+    };
+    lian_zodiacs(&bet.content).len() >= size
 }
 
 fn parse_lian_size(play: &str) -> Option<usize> {
@@ -892,6 +906,27 @@ mod tests {
         assert!((r1.risk - (96.0 - 50.0 * 47.0)).abs() < 1e-6);
         let empty = col.rows.iter().find(|r| r.key == "03").unwrap();
         assert!((empty.risk - 96.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lian_bets_with_too_few_zodiacs_do_not_inflate_totals() {
+        // 「三连肖 鼠牛」内容只有 2 个生肖，校验会失败，列表里组不出任何一行。
+        // 它不能算进区头合计，否则会出现「有金额、没有记录」。
+        let bets = vec![
+            bet("三连肖", "鼠,牛", 77.0, 1.0),
+            bet("三连肖", "鼠,牛,虎", 50.0, 1.0),
+        ];
+        let cols = panel(
+            PanelList::LianXiao,
+            &bets,
+            &draws(),
+            &OddsConfig::default(),
+            None,
+            3,
+        );
+        assert_eq!(cols[0].total_stake, 50.0);
+        assert_eq!(cols[0].rows.len(), 1);
+        assert_eq!(cols[0].rows[0].stake, 50.0);
     }
 
     #[test]

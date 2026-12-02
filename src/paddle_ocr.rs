@@ -291,6 +291,89 @@ struct Engine {
     decoder: Decoder,
 }
 
+/// VC++ 运行库文件名（onnxruntime.dll 直接依赖这四个）。
+#[cfg(windows)]
+const RUNTIME_DLLS: [&str; 4] = [
+    "VCRUNTIME140.dll",
+    "VCRUNTIME140_1.dll",
+    "MSVCP140.dll",
+    "MSVCP140_1.dll",
+];
+
+// 直接声明这两个 Win32 API，避免给 `windows-sys` 增加 feature 后
+// 引发 GNU 工具链对 `dlltool.exe` 的依赖。
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryExW(
+        lp_lib_file_name: *const u16,
+        h_file: *mut core::ffi::c_void,
+        dw_flags: u32,
+    ) -> *mut core::ffi::c_void;
+    fn FreeLibrary(h_lib_module: *mut core::ffi::c_void) -> i32;
+}
+
+/// 从模型目录按完整路径预加载 VC++ 运行库。
+///
+/// `ort` 用 `LoadLibraryExW(path, 0, 0)` 加载 onnxruntime.dll，这种加载方式
+/// 找依赖时只查 **exe 目录 / System32 / Windows / 当前目录 / PATH**，不会查
+/// onnxruntime.dll 自己所在的目录。因此放在 `XZG_Data/paddleocr/` 里的运行库
+/// 若不先加载，目标机没装 VC++ 运行库时仍会报 126。
+/// 提前按完整路径加载后，onnxruntime.dll 的导入会直接复用它。
+#[cfg(windows)]
+fn preload_runtime_dlls(dir: &Path) -> Option<(&'static str, u32)> {
+    use std::os::windows::ffi::OsStrExt;
+
+    for name in RUNTIME_DLLS {
+        let path = dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: wide 以 NUL 结尾且在调用期间存活。
+        // 成功后故意不 FreeLibrary，让模块保持加载供 onnxruntime.dll 解析导入。
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if handle.is_null() {
+            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+            return Some((name, code));
+        }
+    }
+    None
+}
+
+/// 用 Win32 API 重新加载 DLL，取出失败时的具体错误码（126/193/5/1114…）。
+/// flags 必须与 `ort`/libloading 一致（0），否则测出来的结果和实际加载不一致。
+#[cfg(windows)]
+fn dll_load_error_code(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: wide 以 NUL 结尾且在调用期间存活；成功得到的句柄立即释放。
+    unsafe {
+        let handle = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0);
+        if handle.is_null() {
+            Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32)
+        } else {
+            FreeLibrary(handle);
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn describe_load_error(code: u32) -> &'static str {
+    match code {
+        126 => "找不到依赖 DLL：通常是缺少 VC++ 运行库；Windows 7 缺系统 API 也会报此错",
+        127 => "找不到指定的过程：DLL 版本不匹配或被同名文件替换",
+        193 => "不是有效的 Win32 程序：32/64 位不匹配，或 onnxruntime.dll 已损坏",
+        5 => "拒绝访问：被杀毒软件拦截、权限不足或文件被占用",
+        1114 => "DLL 初始化例程失败",
+        998 => "无法读取文件：路径无权限或文件损坏",
+        87 => "参数错误：DLL 路径无效",
+        _ => "未知错误",
+    }
+}
+
 impl Engine {
     fn load() -> Result<Self, String> {
         let dir = model_dir();
@@ -311,8 +394,39 @@ impl Engine {
         let dict_file = ensure_dict(&dir)?;
         let dict = read_dict(&dict_file)?;
 
+        // 先把模型目录里的 VC++ 运行库按完整路径加载进来，再加载 onnxruntime.dll。
+        #[cfg(windows)]
+        let preload_failure = preload_runtime_dlls(&dir);
+
         let env = ort::init_from(&dll)
-            .map_err(|e| format!("加载 {} 失败：{e}", dll.display()))?
+            .map_err(|e| {
+                let mut msg = format!("加载 {} 失败：{e}", dll.display());
+                if msg.contains("LoadLibraryEx") {
+                    #[cfg(windows)]
+                    if let Some((name, code)) = preload_failure {
+                        msg.push_str(&format!(
+                            "\n加载运行库 {name} 失败，Win32 错误码 {code}：{}",
+                            describe_load_error(code)
+                        ));
+                    }
+                    #[cfg(windows)]
+                    if let Some(code) = dll_load_error_code(&dll) {
+                        msg.push_str(&format!(
+                            "\nWin32 错误码 {code}：{}",
+                            describe_load_error(code)
+                        ));
+                    }
+                    msg.push_str(
+                        "\n\n常见原因：缺少 Microsoft Visual C++ 2015–2022 x64 运行库，\
+                         或 onnxruntime.dll 被锁定/损坏。\n\
+                         解决办法：安装 vc_redist.x64.exe，或把 msvcp140.dll、msvcp140_1.dll、\
+                         vcruntime140.dll、vcruntime140_1.dll 放到小掌柜.exe 同目录，\
+                         或放到模型目录（与 onnxruntime.dll 同目录）后重试。\n\
+                         若目标机是 Windows 7：ONNX Runtime 1.19 不支持，需要 Windows 10 及以上。",
+                    );
+                }
+                msg
+            })?
             .build()
             .map_err(|e| format!("初始化 ONNX Runtime 失败：{e}"))?;
         let det = Session::builder(&env)
@@ -369,27 +483,9 @@ impl Engine {
 
         let mut out = Vec::new();
         for line in lines {
-            let (input, width) = rec_input(&img, line);
-            let tensor = Tensor::from_array(([1usize, 3, REC_HEIGHT, width], input))
-                .map_err(|e| format!("构造识别输入失败：{e}"))?;
-            let outputs = self
-                .rec
-                .run(ort::inputs![tensor])
-                .map_err(|e| format!("识别模型推理失败：{e}"))?;
-            let (shape, probs) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| format!("读取识别结果失败：{e}"))?;
-            if shape.len() != 3 {
-                return Err(format!("识别结果形状异常：{shape:?}"));
-            }
-            let (steps, classes) = (shape[1] as usize, shape[2] as usize);
-            if probs.len() < steps * classes {
-                return Err("识别结果数据不完整".to_string());
-            }
-            let (text, score) = self.decoder.decode(probs, steps, classes);
-            let text = text.trim();
+            let (text, score) = run_rec(&mut self.rec, &self.decoder, &img, line)?;
             if !text.is_empty() && score >= DROP_SCORE {
-                out.push(text.to_string());
+                out.push(text);
             }
         }
         if out.is_empty() {
@@ -397,6 +493,33 @@ impl Engine {
         }
         Ok(out.join("\n"))
     }
+}
+
+/// 对一张已经裁好的行图跑识别：构造输入 → 推理 → 按字典解码。
+fn run_rec(
+    rec: &mut Session,
+    decoder: &Decoder,
+    img: &RgbImage,
+    line: Rect,
+) -> Result<(String, f32), String> {
+    let (input, width) = rec_input(img, line);
+    let tensor = Tensor::from_array(([1usize, 3, REC_HEIGHT, width], input))
+        .map_err(|e| format!("构造识别输入失败：{e}"))?;
+    let outputs = rec
+        .run(ort::inputs![tensor])
+        .map_err(|e| format!("识别模型推理失败：{e}"))?;
+    let (shape, probs) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| format!("读取识别结果失败：{e}"))?;
+    if shape.len() != 3 {
+        return Err(format!("识别结果形状异常：{shape:?}"));
+    }
+    let (steps, classes) = (shape[1] as usize, shape[2] as usize);
+    if probs.len() < steps * classes {
+        return Err("识别结果数据不完整".to_string());
+    }
+    let (text, score) = decoder.decode(probs, steps, classes);
+    Ok((text.trim().to_string(), score))
 }
 
 fn rec_classes(rec: &Session) -> Result<usize, String> {
@@ -441,6 +564,191 @@ fn with_engine<T>(f: impl FnOnce(&mut Engine) -> Result<T, String>) -> Result<T,
 /// 识别一张剪贴板位图。阻塞，必须在后台线程调用。
 pub fn recognize(bitmap: &Bitmap) -> Result<String, String> {
     with_engine(|engine| engine.recognize(bitmap))
+}
+
+// ── 识别模型对比（离线实验） ───────────────────────────────────────────────
+
+pub struct BenchReport {
+    pub summary: String,
+    /// 每行 `图片路径\t标注\t识别结果\t置信度`，便于人工看错例。
+    pub lines_tsv: String,
+}
+
+/// 用指定 rec 模型 + 字典，对「图片路径<TAB>标注」文件逐行识别并统计准确率。
+///
+/// 只跑识别（不跑检测）：输入应当已经是单行裁剪图。对比两种模型时用同一份
+/// 标签文件，分别指定各自的 rec.onnx 和字典即可。
+pub fn bench(label_file: &Path, model: &Path, dict_path: &Path) -> Result<BenchReport, String> {
+    let labels = read_labels(label_file)?;
+    if labels.is_empty() {
+        return Err(format!("{} 里没有样本", label_file.display()));
+    }
+    let dir = model.parent().unwrap_or_else(|| Path::new("."));
+    let dll = find_dll(dir)
+        .or_else(|| find_dll(&model_dir()))
+        .ok_or_else(|| "找不到 onnxruntime.dll".to_string())?;
+    #[cfg(windows)]
+    let _ = preload_runtime_dlls(dir);
+
+    let env = ort::init_from(&dll)
+        .map_err(|e| format!("加载 {} 失败：{e}", dll.display()))?
+        .build()
+        .map_err(|e| format!("初始化 ONNX Runtime 失败：{e}"))?;
+    let mut rec = Session::builder(&env)
+        .map_err(|e| format!("创建识别会话失败：{e}"))?
+        .commit_from_file(model)
+        .map_err(|e| format!("加载 {} 失败：{e}", model.display()))?;
+    let dict = read_dict(dict_path)?;
+    let classes = rec_classes(&rec)?;
+    let decoder = Decoder::new(&dict, classes)?;
+
+    let mut exact = 0usize;
+    let mut exact_norm = 0usize;
+    let mut errors = 0usize;
+    let mut chars = 0usize;
+    let mut edits = 0usize;
+    let mut score_sum = 0f64;
+    let mut tsv = String::new();
+    let total = labels.len();
+    for (i, (path, expected)) in labels.iter().enumerate() {
+        if i % 50 == 0 {
+            eprintln!("[{i}/{total}] {path}");
+        }
+        let img = match image::open(path) {
+            Ok(img) => img.to_rgb8(),
+            Err(e) => {
+                errors += 1;
+                tsv.push_str(&format!(
+                    "{}\t{}\t<读图失败：{}>\t0\n",
+                    tsv_escape(path),
+                    tsv_escape(expected),
+                    tsv_escape(&e.to_string())
+                ));
+                continue;
+            }
+        };
+        let (w, h) = img.dimensions();
+        let line = Rect {
+            x1: 0,
+            y1: 0,
+            x2: w as i32,
+            y2: h as i32,
+            score: 1.0,
+        };
+        let (got, score) = run_rec(&mut rec, &decoder, &img, line)?;
+        let want = expected.trim();
+        if got == want {
+            exact += 1;
+        }
+        let want_norm = compact_text(want);
+        let got_norm = compact_text(&got);
+        if want_norm == got_norm {
+            exact_norm += 1;
+        }
+        chars += want_norm.chars().count();
+        edits += edit_distance(&want_norm, &got_norm);
+        score_sum += score as f64;
+        tsv.push_str(&format!(
+            "{}\t{}\t{}\t{:.4}\n",
+            tsv_escape(path),
+            tsv_escape(want),
+            tsv_escape(&got),
+            score
+        ));
+    }
+
+    let ok = total - errors;
+    let pct = |n: usize| {
+        if ok == 0 {
+            0.0
+        } else {
+            n as f64 * 100.0 / ok as f64
+        }
+    };
+    let cer = if chars == 0 {
+        0.0
+    } else {
+        edits as f64 * 100.0 / chars as f64
+    };
+    let avg_score = if ok == 0 { 0.0 } else { score_sum / ok as f64 };
+    let summary = format!(
+        "OCR 识别对比\n\
+         模型：{}\n\
+         字典：{}（{} 字）\n\
+         输出类别：{}，解码模式：{}\n\
+         样本：{}（读图失败 {}）\n\
+         完全一致（原样）：{}/{}（{:.2}%）\n\
+         完全一致（去空白）：{}/{}（{:.2}%）\n\
+         字符错误率 CER：{}/{}（{:.2}%）\n\
+         平均置信度：{:.4}\n",
+        model.display(),
+        dict_path.display(),
+        dict.len(),
+        classes,
+        decoder.mode.label(),
+        total,
+        errors,
+        exact,
+        ok,
+        pct(exact),
+        exact_norm,
+        ok,
+        pct(exact_norm),
+        edits,
+        chars,
+        cer,
+        avg_score,
+    );
+    Ok(BenchReport {
+        summary,
+        lines_tsv: tsv,
+    })
+}
+
+fn read_labels(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取标签文件 {} 失败：{e}", path.display()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((path, label)) = line.split_once('\t') else {
+            return Err(format!(
+                "标签文件第 {} 行不是「图片路径<TAB>标注」",
+                i + 1
+            ));
+        };
+        out.push((path.trim().to_string(), label.to_string()));
+    }
+    Ok(out)
+}
+
+fn compact_text(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn tsv_escape(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ")
+}
+
+/// 字符级编辑距离（Levenshtein），按 Unicode 字符计。
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
 }
 
 // ── 状态 ─────────────────────────────────────────────────────────────────
@@ -718,6 +1026,19 @@ fn rec_input(img: &RgbImage, r: Rect) -> (Vec<f32>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_distance_counts_char_edits() {
+        assert_eq!(edit_distance("三中三", "三中三"), 0);
+        assert_eq!(edit_distance("三中三", "三申三"), 1);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("abc", ""), 3);
+    }
+
+    #[test]
+    fn compact_text_drops_whitespace() {
+        assert_eq!(compact_text(" 80 40\t40\n40 "), "80404040");
+    }
 
     #[test]
     fn direct_decoder_matches_small_dict() {

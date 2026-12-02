@@ -22,3 +22,5 @@ member	52692955369@chatroom	wxid_h52dey2npxs722
 member	52735467142@chatroom	wxid_9yak8cad5g0q12
 member	53560955458@chatroom	wxid_e1mcg0epji5d12
 member	58558707014@chatroom	wxid_1sq9d2zqy0gt12
+group	测试
+member	58558707014@chatroom	wxid_1sq9d2zqy0gt12

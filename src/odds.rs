@@ -305,6 +305,39 @@ impl OddsConfig {
             .or_insert_with(default_masks);
     }
 
+    /// 某个分组里这个会员是否真的改过字段（空覆盖不算）。
+    pub fn has_scoped_member_override(&self, group: &str, identity: &str) -> bool {
+        let key = scoped_member_key(group, identity);
+        self.member_owned
+            .get(&key)
+            .is_some_and(|m| m.iter().any(OwnedMask::any))
+    }
+
+    /// 某个分组里这个会员在指定地区是否改过字段。
+    /// 同一会员可以在不同分组分别设置不同地区的赔率。
+    pub fn has_scoped_member_override_in_region(
+        &self,
+        group: &str,
+        identity: &str,
+        region: usize,
+    ) -> bool {
+        let key = scoped_member_key(group, identity);
+        self.member_owned
+            .get(&key)
+            .and_then(|m| m.get(region))
+            .is_some_and(OwnedMask::any)
+    }
+
+    /// 删除已经不存在的分组对应的会员覆盖，避免残留数据继续影响结算。
+    pub fn retain_member_groups(&mut self, groups: &[String]) {
+        let keep = |key: &str| match split_scoped_member_key(key) {
+            Some((group, _)) => groups.iter().any(|name| name == group),
+            None => true,
+        };
+        self.members.retain(|key, _| keep(key));
+        self.member_owned.retain(|key, _| keep(key));
+    }
+
     /// 分组在某地区的生效值：默认 + 本组显式覆盖。
     pub fn group_effective(&self, group: Option<&str>, region: usize) -> OddsSet {
         let region = region.min(2);
@@ -325,6 +358,15 @@ impl OddsConfig {
         }
     }
 
+    /// 把某个会员键的显式覆盖叠加到 `base` 上；没有这个键时返回 `None`。
+    fn apply_member(&self, key: &str, base: &OddsSet, region: usize) -> Option<OddsSet> {
+        let sets = self.members.get(key)?;
+        match self.member_owned.get(key).and_then(|m| m.get(region)) {
+            Some(mask) => Some(merge_set(base, &sets[region], mask)),
+            None => Some(sets[region].clone()),
+        }
+    }
+
     /// 会员在某地区的生效值：分组生效值 + 会员显式覆盖。
     fn member_effective(
         &self,
@@ -332,12 +374,18 @@ impl OddsConfig {
         group: Option<&str>,
         region: usize,
     ) -> Option<OddsSet> {
-        let sets = self.members.get(key)?;
         let base = self.group_effective(group, region);
-        match self.member_owned.get(key).and_then(|m| m.get(region)) {
-            Some(mask) => Some(merge_set(&base, &sets[region], mask)),
-            None => Some(sets[region].clone()),
+        self.apply_member(key, &base, region)
+    }
+
+    /// 会员覆盖的「上一级」生效值：分组 + 旧版全局会员覆盖（不含分组内覆盖）。
+    /// 编辑分组内会员覆盖时，未改字段显示的就是这一层。
+    pub fn member_inherited(&self, identity: &str, group: Option<&str>, region: usize) -> OddsSet {
+        let mut base = self.group_effective(group, region);
+        if let Some(set) = self.apply_member(identity, &base, region) {
+            base = set;
         }
+        base
     }
 
     /// 结算时取赔率：会员覆盖 → 分组 → 默认。
@@ -356,13 +404,20 @@ impl OddsConfig {
         group: Option<&str>,
         region: usize,
     ) -> OddsSet {
-        if let Some(set) = self.member_effective(identity, group, region) {
-            return set;
+        // 分层：分组 → 旧版全局会员覆盖（按来源身份，其次按昵称）→ 分组内会员覆盖。
+        let mut base = self.group_effective(group, region);
+        if let Some(set) = self.apply_member(identity, &base, region) {
+            base = set;
+        } else if let Some(set) = self.apply_member(nick, &base, region) {
+            base = set;
         }
-        if let Some(set) = self.member_effective(nick, group, region) {
-            return set;
+        if let Some(g) = group {
+            let key = scoped_member_key(g, identity);
+            if let Some(set) = self.apply_member(&key, &base, region) {
+                base = set;
+            }
         }
-        self.group_effective(group, region)
+        base
     }
 
 }
@@ -384,6 +439,21 @@ fn store_path() -> PathBuf {
 
 fn clean_name(name: &str) -> String {
     name.replace(['\t', '\n', '\r'], " ").trim().to_string()
+}
+
+/// 分组内的会员覆盖键：`g:<分组>\u{1f}m:<会话>:<发送人>`。
+///
+/// 会员可以同时属于多个分组；不带分组前缀的旧键仍按「全局会员覆盖」兼容。
+const SCOPED_SEP: char = '\u{1f}';
+
+pub fn scoped_member_key(group: &str, identity: &str) -> String {
+    format!("g:{group}{SCOPED_SEP}{identity}")
+}
+
+pub fn split_scoped_member_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix("g:")?;
+    let (group, identity) = rest.split_once(SCOPED_SEP)?;
+    (!group.is_empty() && !identity.is_empty()).then_some((group, identity))
 }
 
 pub fn load() -> OddsConfig {
@@ -654,6 +724,124 @@ mod tests {
         );
         // 来源分组本身不受影响。
         assert_eq!(back.resolve("", Some("A"), 0).value("two_in_two"), 70.0);
+    }
+
+    #[test]
+    fn scoped_member_overrides_are_per_group() {
+        let mut cfg = OddsConfig::default();
+        cfg.ensure_group("A");
+        cfg.ensure_group("B");
+        let ident = "m:g@chatroom:wxid_u";
+
+        let ka = scoped_member_key("A", ident);
+        cfg.members.insert(ka.clone(), default_regions());
+        cfg.member_owned.insert(ka.clone(), default_masks());
+        cfg.members.get_mut(&ka).unwrap()[0]
+            .value_mut("two_in_two")
+            .map(|v| *v = 70.0);
+        cfg.member_owned.get_mut(&ka).unwrap()[0].set_owned("two_in_two", true);
+
+        let kb = scoped_member_key("B", ident);
+        cfg.members.insert(kb.clone(), default_regions());
+        cfg.member_owned.insert(kb.clone(), default_masks());
+        cfg.members.get_mut(&kb).unwrap()[0]
+            .value_mut("rw_two_in_two")
+            .map(|v| *v = 12.0);
+        cfg.member_owned.get_mut(&kb).unwrap()[0].set_owned("rw_two_in_two", true);
+
+        assert!(cfg.has_scoped_member_override("A", ident));
+        assert!(cfg.has_scoped_member_override("B", ident));
+        assert!(!cfg.has_scoped_member_override("C", ident));
+
+        // A 组只改二中二，回水仍默认 15；B 组只改回水，赔率仍默认 66。
+        let a = cfg.resolve_member(ident, "", Some("A"), 0);
+        assert_eq!(a.value("two_in_two"), 70.0);
+        assert_eq!(a.value("rw_two_in_two"), 15.0);
+        let b = cfg.resolve_member(ident, "", Some("B"), 0);
+        assert_eq!(b.value("two_in_two"), 66.0);
+        assert_eq!(b.value("rw_two_in_two"), 12.0);
+
+        // 存盘读回仍然分开。
+        let back = parse(&serialize(&cfg));
+        assert_eq!(
+            back.resolve_member(ident, "", Some("A"), 0).value("two_in_two"),
+            70.0
+        );
+        assert_eq!(
+            back.resolve_member(ident, "", Some("B"), 0).value("rw_two_in_two"),
+            12.0
+        );
+    }
+
+    #[test]
+    fn scoped_member_region_specific_values_roundtrip() {
+        let mut cfg = OddsConfig::default();
+        cfg.ensure_group("A");
+        let ident = "m:g:u";
+        let key = scoped_member_key("A", ident);
+        cfg.members.insert(key.clone(), default_regions());
+        cfg.member_owned.insert(key.clone(), default_masks());
+        // 只改香港地区的回水。
+        cfg.members.get_mut(&key).unwrap()[1]
+            .value_mut("rw_two_in_two")
+            .map(|v| *v = 9.5);
+        cfg.member_owned.get_mut(&key).unwrap()[1].set_owned("rw_two_in_two", true);
+
+        let back = parse(&serialize(&cfg));
+        assert_eq!(
+            back.resolve_member(ident, "", Some("A"), 0)
+                .value("rw_two_in_two"),
+            15.0
+        );
+        assert_eq!(
+            back.resolve_member(ident, "", Some("A"), 1)
+                .value("rw_two_in_two"),
+            9.5
+        );
+        assert!(back.has_scoped_member_override_in_region("A", ident, 1));
+        assert!(!back.has_scoped_member_override_in_region("A", ident, 0));
+    }
+
+    #[test]
+    fn legacy_global_member_override_is_base_for_scoped_override() {
+        let mut cfg = OddsConfig::default();
+        cfg.ensure_group("A");
+        cfg.ensure_member("m:g:u", Some("A"));
+        cfg.members.get_mut("m:g:u").unwrap()[0]
+            .value_mut("two_in_two")
+            .map(|v| *v = 80.0);
+        cfg.member_owned.get_mut("m:g:u").unwrap()[0].set_owned("two_in_two", true);
+
+        let key = scoped_member_key("A", "m:g:u");
+        cfg.members.insert(key.clone(), default_regions());
+        cfg.member_owned.insert(key.clone(), default_masks());
+        cfg.members.get_mut(&key).unwrap()[0]
+            .value_mut("rw_two_in_two")
+            .map(|v| *v = 10.0);
+        cfg.member_owned.get_mut(&key).unwrap()[0].set_owned("rw_two_in_two", true);
+
+        let set = cfg.resolve_member("m:g:u", "", Some("A"), 0);
+        assert_eq!(set.value("two_in_two"), 80.0); // 旧全局覆盖
+        assert_eq!(set.value("rw_two_in_two"), 10.0); // 分组内覆盖
+    }
+
+    #[test]
+    fn deleted_group_removes_its_scoped_member_overrides() {
+        let mut cfg = OddsConfig::default();
+        cfg.ensure_group("A");
+        cfg.ensure_group("B");
+        let ident = "m:g:u";
+        let ka = scoped_member_key("A", ident);
+        let kb = scoped_member_key("B", ident);
+        for key in [&ka, &kb] {
+            cfg.members.insert(key.clone(), default_regions());
+            cfg.member_owned.insert(key.clone(), default_masks());
+            cfg.member_owned.get_mut(key).unwrap()[0].set_owned("two_in_two", true);
+        }
+        cfg.retain_member_groups(&["B".to_string()]);
+        assert!(!cfg.members.contains_key(&ka));
+        assert!(!cfg.member_owned.contains_key(&ka));
+        assert!(cfg.members.contains_key(&kb));
     }
 
     #[test]

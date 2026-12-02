@@ -23,7 +23,7 @@ use crate::edits::{self, EditKey};
 use crate::groups;
 use crate::keywords::{self, Field, KeywordSettings, Section};
 use crate::loader::{self, Msg};
-use crate::messages::{self, ImportMsg, ImportRequest, MonitorMsg};
+use crate::messages::{self, ImportRequest, MonitorMsg};
 use crate::model::{
     AppData, Avatar, Group, ImportResult, MemberGroup, MsgRow, Person, QuoteRef,
 };
@@ -412,6 +412,14 @@ enum OrdersState {
     Failed(String),
 }
 
+/// 导入线程的回传消息。注单转换在导入线程里完成，避免大批量导入时
+/// 在 UI 线程逐条转换导致界面卡住。
+enum ImportMsg {
+    Status(String),
+    Done(Box<ImportResult>, Box<HashMap<EditKey, ConvertOutput>>),
+    Failed(String),
+}
+
 /// 注单列表里一行的选择键：(sort, 会话, 昵称, 内容, local_id)。
 /// 同一秒发送的多条消息 sort 可能相同，local_id 用来区分，避免选中 / OCR /
 /// 删除时串到另一条。
@@ -614,10 +622,9 @@ pub struct ViewerApp {
     odds_dirty: bool,
     odds_scope: OddsScope,
     odds_region: usize,
-    /// 赔率设置：左侧玩法分组导航 / 搜索 / 只看已修改
+    /// 赔率设置：左侧玩法分组导航 / 搜索
     odds_group_tab: usize,
     odds_search: String,
-    odds_only_modified: bool,
     /// 「复制当前赔率配置到其他会员」弹窗是否打开
     odds_copy_open: bool,
     /// 复制弹窗里勾选的会员（身份键 `m:会话:发送人`）
@@ -713,7 +720,9 @@ pub struct ViewerApp {
 enum OddsScope {
     Default,
     Group(String),
-    Member(String),
+    /// 分组内的会员覆盖：同一会员在不同分组可以各设一套。
+    /// `group` 为 `None` 时表示旧的全局会员覆盖。
+    Member { group: Option<String>, key: String },
 }
 
 /// 总账里的一条注单（一行）。
@@ -927,7 +936,6 @@ impl ViewerApp {
             odds_region: 0,
             odds_group_tab: 0,
             odds_search: String::new(),
-            odds_only_modified: false,
             odds_copy_open: false,
             odds_copy_targets: HashSet::new(),
             odds_copy_msg: None,
@@ -1281,7 +1289,7 @@ impl ViewerApp {
         for m in msgs {
             match m {
                 ImportMsg::Status(s) => self.orders_state = OrdersState::Loading(s),
-                ImportMsg::Done(res) => {
+                ImportMsg::Done(res, conversions) => {
                     let ImportResult { rows, .. } = *res;
                     self.orders.clear();
                     self.order_keys.clear();
@@ -1289,7 +1297,7 @@ impl ViewerApp {
                     self.info_hit_cache.clear();
                     self.references.clear();
                     self.reference_keys.clear();
-                    self.fill_orders(rows);
+                    self.fill_orders(rows, Some(*conversions));
                     self.orders_state = OrdersState::Ready;
                     self.last_update = now_hms();
                     self.import_rx = None;
@@ -1302,6 +1310,11 @@ impl ViewerApp {
         }
         if disconnected {
             self.import_rx = None;
+            // 导入线程异常退出（例如转换环节 panic）时不能让界面一直停在加载中。
+            if matches!(self.orders_state, OrdersState::Loading(_)) {
+                self.orders_state =
+                    OrdersState::Failed("导入线程异常结束，请重新导入。".to_string());
+            }
         }
     }
 
@@ -1323,7 +1336,7 @@ impl ViewerApp {
         for m in msgs {
             match m {
                 MonitorMsg::Rows(rows) => {
-                    self.fill_orders(rows);
+                    self.fill_orders(rows, None);
                     self.last_update = now_hms();
                 }
                 // 监控状态不再在界面上展示；读取一下 payload，避免字段被判为未使用。
@@ -1343,7 +1356,11 @@ impl ViewerApp {
         }
     }
 
-    fn fill_orders(&mut self, rows: Vec<MsgRow>) {
+    fn fill_orders(
+        &mut self,
+        rows: Vec<MsgRow>,
+        mut precomputed: Option<HashMap<EditKey, ConvertOutput>>,
+    ) {
         let filter = self.reference_filter.clone();
         let mut new_reference = false;
         // 保存过编辑内容的，用编辑后的文本覆盖微信原文；撤回提示也按编辑后的
@@ -1448,11 +1465,23 @@ impl ViewerApp {
             );
             if self.order_keys.insert(key) {
                 // 新增的注单自动跑一次「提交」转换，选中时直接显示明细。
-                let mut conv = safe_convert(&r.content, &self.keywords, &self.replacements);
-                self.apply_doubt_override(&edit_key(&r), &mut conv);
-                self.auto_converted.insert(edit_key(&r), conv);
+                // 批量导入的转换已在导入线程完成，这里直接取用。
+                let ekey = edit_key(&r);
+                let from_batch = precomputed.is_some();
+                let mut conv = precomputed
+                    .as_mut()
+                    .and_then(|m| m.remove(&ekey))
+                    .unwrap_or_else(|| {
+                        let mut c = safe_convert(&r.content, &self.keywords, &self.replacements);
+                        self.apply_doubt_override(&ekey, &mut c);
+                        c
+                    });
+                // 批量转换用的是导入开始时的「取消存疑」快照；这里按当前状态再校正。
+                if from_batch {
+                    self.apply_doubt_override(&ekey, &mut conv);
+                }
+                self.auto_converted.insert(ekey, conv);
                 self.orders.push(r);
-                self.info_hit_cache.clear();
             }
         }
         self.orders.sort_by_key(|r| r.sort);
@@ -4032,56 +4061,62 @@ impl ViewerApp {
 
     /// 该会话 / 成员命中的、配置过赔率的分组（按分组创建顺序取第一个）。
     fn group_with_odds_for(&self, chat: &str, sender: &str) -> Option<String> {
+        let identity = member_identity(chat, sender);
+        // 1) 某个分组里给这个会员单独设过赔率：用那个分组，即使该分组
+        //    本身没有配置分组级赔率。这样「同一个人在不同分组各设一套」才有意义。
+        if let Some(g) = self.groups.iter().find(|g| {
+            identity_in_group(g, chat, sender)
+                && self.odds.has_scoped_member_override(&g.name, &identity)
+        }) {
+            return Some(g.name.clone());
+        }
+        // 2) 否则沿用原规则：第一个配置了分组赔率的分组。
         self.groups
             .iter()
             .find(|g| {
-                self.odds.has_group(&g.name)
-                    && (g.contacts.contains(chat)
-                        || g.members.contains(&(chat.to_string(), sender.to_string())))
+                self.odds.has_group(&g.name) && identity_in_group(g, chat, sender)
             })
             .map(|g| g.name.clone())
     }
 
-    fn group_with_odds_for_member(&self, key: &MemberKey) -> Option<String> {
-        self.groups
-            .iter()
-            .find(|g| {
-                self.odds.has_group(&g.name)
-                    && match key {
-                        MemberKey::Contact(chat) => g.contacts.contains(chat),
-                        MemberKey::Member(chat, member) => {
-                            g.members.contains(&(chat.clone(), member.clone()))
-                        }
-                    }
-            })
-            .map(|g| g.name.clone())
+    /// 按地区选分组：优先选在该地区给这个会员设过覆盖的分组，
+    /// 这样同一会员可以在两组里分别设置不同地区的赔率。
+    fn group_with_odds_for_region(
+        &self,
+        chat: &str,
+        sender: &str,
+        region: usize,
+    ) -> Option<String> {
+        let identity = member_identity(chat, sender);
+        if let Some(g) = self.groups.iter().find(|g| {
+            identity_in_group(g, chat, sender)
+                && self
+                    .odds
+                    .has_scoped_member_override_in_region(&g.name, &identity, region)
+        }) {
+            return Some(g.name.clone());
+        }
+        self.group_with_odds_for(chat, sender)
     }
 
     /// 某条注单在指定地区的赔率：会员覆盖（来源身份 → 旧昵称）→ 分组 → 默认。
     fn odds_for_row(&self, row: &MsgRow, lottery: &str) -> crate::odds::OddsSet {
-        let group = self.group_with_odds_for(&row.chat, &row.sender);
+        let region = crate::odds::region_index(lottery);
+        let group = self.group_with_odds_for_region(&row.chat, &row.sender, region);
         let identity = member_identity(&row.chat, &row.sender);
-        self.odds.resolve_member(
-            &identity,
-            &row.nick,
-            group.as_deref(),
-            crate::odds::region_index(lottery),
-        )
+        self.odds
+            .resolve_member(&identity, &row.nick, group.as_deref(), region)
     }
 
     /// 详情面板正在展示的会员（注单详情优先，其次单条录入选中的会员）。
     fn detail_odds(&self, lottery: &str) -> crate::odds::OddsSet {
+        let region = crate::odds::region_index(lottery);
         if let Some(row) = &self.selected_order_row {
-            let group = self.group_with_odds_for(&row.chat, &row.sender);
+            let group = self.group_with_odds_for_region(&row.chat, &row.sender, region);
             let identity = member_identity(&row.chat, &row.sender);
             return self
                 .odds
-                .resolve_member(
-                    &identity,
-                    &row.nick,
-                    group.as_deref(),
-                    crate::odds::region_index(lottery),
-                );
+                .resolve_member(&identity, &row.nick, group.as_deref(), region);
         }
         if let Some(key) = &self.single_member {
             if let Some(choice) = self.single_members.iter().find(|c| &c.key == key) {
@@ -4090,17 +4125,16 @@ impl ViewerApp {
                     MemberKey::Member(chat, member) => (chat.as_str(), member.as_str()),
                 };
                 let identity = member_identity(chat, member);
-                let group = self.group_with_odds_for_member(key);
+                let group = self.group_with_odds_for_region(chat, member, region);
                 return self.odds.resolve_member(
                     &identity,
                     &choice.nick,
                     group.as_deref(),
-                    crate::odds::region_index(lottery),
+                    region,
                 );
             }
         }
-        self.odds
-            .resolve_member("", "", None, crate::odds::region_index(lottery))
+        self.odds.resolve_member("", "", None, region)
     }
 
     /// 总账（出账单）：按会员汇总投注，并用「开奖」录入的号码自动对奖，算出
@@ -4119,15 +4153,14 @@ impl ViewerApp {
         let mut blocks: BTreeMap<(String, String, String), LedgerBillBlock> = BTreeMap::new();
         for &i in visible {
             let row = &self.orders[i];
-            let conv = self
-                .auto_converted
-                .get(&edit_key(row))
-                .cloned()
-                .unwrap_or_else(|| {
-                    let mut c = safe_convert(&row.content, &self.keywords, &self.replacements);
-                    self.apply_doubt_override(&edit_key(row), &mut c);
-                    c
-                });
+            let ekey = edit_key(row);
+            // 只借用缓存的转换结果；缺缓存时才临时转换一份，避免每行整份克隆。
+            let mut fallback: Option<ConvertOutput> = None;
+            let conv = self.auto_converted.get(&ekey).unwrap_or_else(|| {
+                let mut c = safe_convert(&row.content, &self.keywords, &self.replacements);
+                self.apply_doubt_override(&ekey, &mut c);
+                fallback.insert(c)
+            });
             let key = (row.nick.clone(), row.chat.clone(), row.sender.clone());
             let block = blocks.entry(key).or_insert_with(|| LedgerBillBlock {
                 name: row.nick.clone(),
@@ -4866,7 +4899,7 @@ impl ViewerApp {
                                     "共 {} 个投注人 · 每竖列最多 30 行，超出往右另起一列 · 每竖列末尾一行小计：# 写「小计」、金额列是本列金额合计、中奖列是本列特码的中奖注额（只统计特码）· 每个投注人底部的总输赢为账房净得（总金额−总中奖−总回水）· 总计上方两行按玩法汇总中奖注额 / 中奖金额。",
                                     block_list.len()
                                 ))
-                                .size(12.0)
+                                .size(bs(12.0))
                                 .color(MUTED),
                             )
                             .wrap(),
@@ -4877,7 +4910,7 @@ impl ViewerApp {
                                     RichText::new(
                                         "分类形式：同一批记录按注单类别拆成小表，一个类别独占一列；# 沿用列表形式里的序号，金额/中奖各是这一类的那一份；没有数据的类别不出表；小计按类别统计。",
                                     )
-                                    .size(11.5)
+                                    .size(bs(11.5))
                                     .color(MUTED),
                                 )
                                 .wrap(),
@@ -4889,9 +4922,9 @@ impl ViewerApp {
                             } else {
                                 MONEY_GREEN
                             };
-                            ui.label(RichText::new(msg).size(11.0).color(color));
+                            ui.label(RichText::new(msg).size(bs(11.0)).color(color));
                         }
-                        ui.add_space(14.0);
+                        ui.add_space(bs(14.0));
 
                         if block_list.is_empty() {
                             ui.add_space(32.0);
@@ -4910,7 +4943,7 @@ impl ViewerApp {
                             if hit.is_some() {
                                 jump = hit;
                             }
-                            ui.add_space(18.0);
+                            ui.add_space(bs(18.0));
                         }
                     });
             });
@@ -5146,20 +5179,19 @@ impl ViewerApp {
             if filter_group.is_some_and(|g| !g.matches(row)) {
                 continue;
             }
-            let conv = self
-                .auto_converted
-                .get(&edit_key(row))
-                .cloned()
-                .unwrap_or_else(|| {
-                    let mut c = safe_convert(&row.content, &self.keywords, &self.replacements);
-                    self.apply_doubt_override(&edit_key(row), &mut c);
-                    c
-                });
+            let ekey = edit_key(row);
+            // 只借用缓存的转换结果；缺缓存时才临时转换一份，避免每行整份克隆。
+            let mut fallback: Option<ConvertOutput> = None;
+            let conv = self.auto_converted.get(&ekey).unwrap_or_else(|| {
+                let mut c = safe_convert(&row.content, &self.keywords, &self.replacements);
+                self.apply_doubt_override(&ekey, &mut c);
+                fallback.insert(c)
+            });
             // 上家的注单在风险页按减额（负数）汇总。
             let upline = self.is_upline_msg(row);
-            for bet in conv.bets {
+            for bet in &conv.bets {
                 out.push(
-                    crate::risk::BetRow::new(bet, &row.time).with_upline(upline),
+                    crate::risk::BetRow::new(bet.clone(), &row.time).with_upline(upline),
                 );
             }
         }
@@ -6014,7 +6046,10 @@ impl ViewerApp {
         }
         if list == crate::risk::PanelList::LianXiao {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("规格").size(12.0).color(MUTED));
+                ui.label(RichText::new("规格").size(12.0).color(MUTED))
+                    .on_hover_text(
+                        "上方「总投注」按全部规格合计；表格只列出当前规格（二/三/四/五连肖）的组合",
+                    );
                 ui.add_space(4.0);
                 egui::Frame::new()
                     .stroke(Stroke::new(1.0, BORDER))
@@ -6247,6 +6282,18 @@ impl ViewerApp {
                                         Layout::top_down(Align::Min),
                                         |ui| {
                                             ui.set_min_width(w);
+                                            // 连肖只显示当前规格的行；本规格没注但别的
+                                            // 规格有金额时，空行提示用户切规格，避免误以为丢数据。
+                                            let empty_hint = (list
+                                                == crate::risk::PanelList::LianXiao
+                                                && views[r].rows.is_empty()
+                                                && views[r].total_stake.abs() > 0.005)
+                                                .then(|| {
+                                                    format!(
+                                                        "该区没有{}记录（其他规格有投注，请切换上方规格）",
+                                                        lian_size_label(self.risk_lian_size)
+                                                    )
+                                                });
                                             risk_column_body(
                                                 ui,
                                                 &widths,
@@ -6254,6 +6301,7 @@ impl ViewerApp {
                                                 &views[r].rows,
                                                 row_h,
                                                 with_risk,
+                                                empty_hint.as_deref(),
                                             );
                                         },
                                     );
@@ -7737,82 +7785,50 @@ impl ViewerApp {
                             // 行与行之间只留 1px；踩中信息码的行下面还要多一行。
                             ui.spacing_mut().item_spacing.y = 1.0;
                             let mut delete_row: Option<MsgRow> = None;
-                            egui::ScrollArea::vertical()
-                                .auto_shrink([false, false])
-                                .id_salt("orders_scroll")
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    for &i in &visible {
-                                        let row = self.orders[i].clone();
-                                        let edit_key = edit_key(&row);
-                                        let sel_key = (
-                                            row.sort,
-                                            row.chat.clone(),
-                                            row.nick.clone(),
-                                            row.content.clone(),
-                                            row.local_id,
-                                        );
-                                        let conv = self
-                                            .auto_converted
-                                            .get(&edit_key)
-                                            .cloned()
-                                            .unwrap_or_else(|| {
-                                                let mut c = safe_convert(
-                                                    &row.content,
-                                                    &self.keywords,
-                                                    &self.replacements,
-                                                );
-                                                self.apply_doubt_override(
-                                                    &edit_key,
-                                                    &mut c,
-                                                );
-                                                c
-                                            });
-                                        let info = self.info_hits_for(&row, &conv);
-                                        let status = if info.is_some() {
-                                            OrderStatus::Info
-                                        } else {
-                                            order_status(Some(&conv))
-                                        };
-                                        let selected = self
-                                            .selected_order_key
-                                            .as_ref()
-                                            == Some(&sel_key);
-                                        let response = msg_row(
-                                            ui,
-                                            &row,
-                                            i,
-                                            selected,
-                                            status,
-                                            info.as_ref(),
-                                        );
-                                        if selected && std::mem::take(&mut self.scroll_to_order) {
-                                            response.scroll_to_me(Some(Align::Center));
-                                        }
-                                        if let Some(hit) = &info {
-                                            let groups = self.info_hit_groups(hit);
-                                            info_hit_line(ui, &groups);
-                                        }
-                                        response.context_menu(|ui| {
-                                            compact_context_menu(ui);
-                                            let del = egui::Button::new(
-                                                RichText::new("删除").size(12.0).color(RED),
-                                            );
-                                            if ui.add(del).clicked() {
-                                                delete_row = Some(row.clone());
-                                                ui.close();
-                                            }
-                                        });
-                                        if response.clicked() {
-                                            self.selected_order_key = Some(sel_key);
-                                            self.selected_order_row = Some(row.clone());
-                                            self.converted = Some(conv);
-                                            self.edit_text = row.content.clone();
-                                            self.edit_time = row.time.clone();
-                                            self.ocr_msg = None;
+                            if self.info_code_keys.is_empty() {
+                                // 没有信息码时每行固定高度：只绘制可视窗口内的行，
+                                // 几千条注单也不会每帧全量排版。
+                                let mut scroll = egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .id_salt("orders_scroll");
+                                if self.scroll_to_order {
+                                    self.scroll_to_order = false;
+                                    if let Some(sel) = &self.selected_order_key {
+                                        if let Some(pos) = visible.iter().position(|&i| {
+                                            let r = &self.orders[i];
+                                            sel.0 == r.sort
+                                                && sel.1 == r.chat
+                                                && sel.2 == r.nick
+                                                && sel.3 == r.content
+                                                && sel.4 == r.local_id
+                                        }) {
+                                            scroll = scroll
+                                                .vertical_scroll_offset(pos as f32 * 27.0);
                                         }
                                     }
+                                }
+                                scroll.show_rows(ui, 26.0, visible.len(), |ui, range| {
+                                    for idx in range {
+                                        self.draw_order_row(
+                                            ui,
+                                            visible[idx],
+                                            false,
+                                            false,
+                                            &mut delete_row,
+                                        );
+                                    }
                                 });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .id_salt("orders_scroll")
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        for &i in &visible {
+                                            self.draw_order_row(ui, i, true, true, &mut delete_row);
+                                        }
+                                    });
+                            }
                             if let Some(row) = delete_row {
                                 self.delete_order(&row);
                             }
@@ -7973,6 +7989,82 @@ impl ViewerApp {
     }
 
     /// 当前分组 / 成员过滤下要显示的注单下标（保持原列表顺序）。
+    /// 画一条注单行。`allow_info` 控制是否画信息码行（无信息码的虚拟列表不需要）；
+    /// `allow_scroll` 控制是否响应 `scroll_to_order`（虚拟列表用滚动偏移处理）。
+    fn draw_order_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        allow_info: bool,
+        allow_scroll: bool,
+        delete_row: &mut Option<MsgRow>,
+    ) {
+        let row = self.orders[i].clone();
+        let ekey = edit_key(&row);
+        let sel_key = (
+            row.sort,
+            row.chat.clone(),
+            row.nick.clone(),
+            row.content.clone(),
+            row.local_id,
+        );
+        // 每帧只取状态的引用，不克隆整份 ConvertOutput；
+        // 信息码需要缓存时才复制一份（避免 &mut self 冲突）。
+        let status = match self.auto_converted.get(&ekey) {
+            Some(conv) => order_status(Some(conv)),
+            None => OrderStatus::Failed,
+        };
+        let info = if allow_info && !self.info_code_keys.is_empty() {
+            let conv_owned = self.auto_converted.get(&ekey).cloned();
+            conv_owned
+                .as_ref()
+                .and_then(|c| self.info_hits_for(&row, c))
+        } else {
+            None
+        };
+        let status = if info.is_some() {
+            OrderStatus::Info
+        } else {
+            status
+        };
+        let selected = self.selected_order_key.as_ref() == Some(&sel_key);
+        let response = msg_row(ui, &row, i, selected, status, info.as_ref());
+        if allow_scroll && selected && std::mem::take(&mut self.scroll_to_order) {
+            response.scroll_to_me(Some(Align::Center));
+        }
+        if let Some(hit) = &info {
+            let groups = self.info_hit_groups(hit);
+            info_hit_line(ui, &groups);
+        }
+        response.context_menu(|ui| {
+            compact_context_menu(ui);
+            let del = egui::Button::new(RichText::new("删除").size(12.0).color(RED));
+            if ui.add(del).clicked() {
+                *delete_row = Some(row.clone());
+                ui.close();
+            }
+        });
+        if response.clicked() {
+            // 选中的只转换一次，详情面板直接复用。
+            let conv = self
+                .auto_converted
+                .get(&ekey)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let mut c =
+                        safe_convert(&row.content, &self.keywords, &self.replacements);
+                    self.apply_doubt_override(&ekey, &mut c);
+                    c
+                });
+            self.selected_order_key = Some(sel_key);
+            self.selected_order_row = Some(row.clone());
+            self.converted = Some(conv);
+            self.edit_text = row.content.clone();
+            self.edit_time = row.time.clone();
+            self.ocr_msg = None;
+        }
+    }
+
     fn visible_order_indices(&self) -> Vec<usize> {
         let group = self
             .order_filter
@@ -8966,6 +9058,7 @@ impl ViewerApp {
                                     changed = true;
                                 }
                             });
+
                         }
                     });
             });
@@ -9165,18 +9258,12 @@ impl ViewerApp {
 
     /// 会员身份键（`m:会话:发送人`）所属的会员分组名。
     fn odds_group_for_identity(&self, key: &str) -> Option<String> {
+        // 分组内的会员覆盖键自带分组，直接用它。
+        if let Some((group, _)) = crate::odds::split_scoped_member_key(key) {
+            return Some(group.to_string());
+        }
         let (chat, sender) = identity_parts(key)?;
-        self.groups
-            .iter()
-            .find(|g| {
-                if chat.ends_with("@chatroom") {
-                    g.members
-                        .contains(&(chat.to_string(), sender.to_string()))
-                } else {
-                    g.contacts.contains(chat)
-                }
-            })
-            .map(|g| g.name.clone())
+        self.group_with_odds_for(chat, sender)
     }
 
     /// 把赔率草稿写回配置并落盘（编辑字段后自动调用）。
@@ -9190,6 +9277,8 @@ impl ViewerApp {
         self.odds_draft
             .group_owned
             .retain(|name, _| group_names.iter().any(|g| g == name));
+        // 分组删掉后，它下面的会员覆盖也一起清掉。
+        self.odds_draft.retain_member_groups(&group_names);
         self.odds = self.odds_draft.clone();
         // 写盘失败时保留 dirty，退出前 Drop 还会再补存一次。
         self.odds_dirty = !crate::odds::save(&self.odds);
@@ -9199,8 +9288,14 @@ impl ViewerApp {
 
     /// 打开赔率弹窗前统一复位：复制当前配置为草稿，并关掉其他设置窗口。
     fn begin_odds_edit(&mut self) {
+        // 上一次弹窗还有没写盘的改动（例如拖动数值时直接点了别处）：先补存，
+        // 否则下面用 self.odds 覆盖草稿会把改动丢掉。
+        if self.odds_dirty {
+            self.persist_odds();
+        }
         self.odds_draft = self.odds.clone();
-        self.odds_dirty = false;
+        // 注意：不要在这里清 odds_dirty。persist_odds 写盘失败时会保留它，
+        // 退出前 / 下次编辑还会再补存；清掉就真的丢盘了。
         self.odds_copy_msg = None;
         self.odds_region = 0;
         self.odds_open = true;
@@ -9213,11 +9308,30 @@ impl ViewerApp {
     /// 成员条右键「设置赔率」：打开赔率弹窗并定位到该会员。
     fn open_odds_for_member(&mut self, key: &MemberKey) {
         let identity = odds_identity_for_member(key);
-        let group = self.odds_group_for_identity(&identity);
+        // 当前成员条若按某个分组筛选，右键设置默认归到这个分组；否则再按
+        // 已配置赔率 / 已有分组内覆盖的分组推断。
+        let group = identity_parts(&identity).and_then(|(chat, sender)| {
+            self.order_filter
+                .as_ref()
+                .filter(|name| {
+                    self.groups.iter().any(|g| {
+                        g.name == **name && identity_in_group(g, chat, sender)
+                    })
+                })
+                .cloned()
+        });
+        let group = group.or_else(|| self.odds_group_for_identity(&identity));
         self.begin_odds_edit();
         // 先把空覆盖建好，弹窗第一帧就能显示「会员：昵称」而不是原始身份键。
-        self.odds_draft.ensure_member(&identity, group.as_deref());
-        self.odds_scope = OddsScope::Member(identity);
+        let store_key = match &group {
+            Some(name) => crate::odds::scoped_member_key(name, &identity),
+            None => identity.clone(),
+        };
+        self.odds_draft.ensure_member(&store_key, group.as_deref());
+        self.odds_scope = OddsScope::Member {
+            group,
+            key: identity,
+        };
     }
 
     /// 分组下拉框右键「设置赔率」：打开赔率弹窗并定位到该分组。
@@ -9239,15 +9353,12 @@ impl ViewerApp {
                 self.odds_draft.group_effective(Some(name), 1),
                 self.odds_draft.group_effective(Some(name), 2),
             ],
-            OddsScope::Member(key) => {
-                let group = self.odds_group_for_identity(key);
+            OddsScope::Member { group, key } => {
+                let group = group.as_deref();
                 [
-                    self.odds_draft
-                        .resolve_member(key, key, group.as_deref(), 0),
-                    self.odds_draft
-                        .resolve_member(key, key, group.as_deref(), 1),
-                    self.odds_draft
-                        .resolve_member(key, key, group.as_deref(), 2),
+                    self.odds_draft.resolve_member(key, key, group, 0),
+                    self.odds_draft.resolve_member(key, key, group, 1),
+                    self.odds_draft.resolve_member(key, key, group, 2),
                 ]
             }
         }
@@ -9309,7 +9420,13 @@ impl ViewerApp {
             // 用身份键 `m:会话:发送人`，同名不同群 / 会话各算一个人。
             let mut targets: HashMap<String, String> = HashMap::new();
             for key in self.odds_draft.members.keys() {
-                targets.insert(key.clone(), member_key_label(key, data));
+                // 分组内的会员覆盖按键里带分组；复制目标仍按「人」列，同一人只出现一次。
+                let target_key = crate::odds::split_scoped_member_key(key)
+                    .map(|(_, identity)| identity.to_string())
+                    .unwrap_or_else(|| key.clone());
+                targets
+                    .entry(target_key.clone())
+                    .or_insert_with(|| member_key_label(&target_key, data));
             }
             for r in &self.orders {
                 if r.nick.is_empty() {
@@ -9326,7 +9443,7 @@ impl ViewerApp {
                 }
             }
             // 来源本人不列为复制目标。
-            if let OddsScope::Member(src) = &self.odds_scope {
+            if let OddsScope::Member { key: src, .. } = &self.odds_scope {
                 targets.remove(src);
             }
             let mut copy_targets: Vec<(String, String)> = targets.into_iter().collect();
@@ -9341,8 +9458,10 @@ impl ViewerApp {
 
         // 编辑视图的局部副本：渲染时同时能读到「上级生效值」，结束后写回草稿。
         let scope = self.odds_scope.clone();
+        // 会员编辑的所属分组由 scope 直接带着：同一成员在不同分组点开时，
+        // 分别继承对应分组的赔率，不再都落到「第一个分组」。
         let member_group = match &scope {
-            OddsScope::Member(key) => self.odds_group_for_identity(key),
+            OddsScope::Member { group, .. } => group.clone(),
             _ => None,
         };
         let (mut scope_sets, mut scope_masks) = match &scope {
@@ -9360,14 +9479,19 @@ impl ViewerApp {
                     ),
                 )
             }
-            OddsScope::Member(key) => {
-                self.odds_draft.ensure_member(key, member_group.as_deref());
+            OddsScope::Member { group, key } => {
+                let store_key = match group {
+                    Some(name) => crate::odds::scoped_member_key(name, key),
+                    None => key.clone(),
+                };
+                self.odds_draft
+                    .ensure_member(&store_key, member_group.as_deref());
                 (
-                    self.odds_draft.members.get(key).cloned().unwrap(),
+                    self.odds_draft.members.get(&store_key).cloned().unwrap(),
                     Some(
                         self.odds_draft
                             .member_owned
-                            .get(key)
+                            .get(&store_key)
                             .cloned()
                             .unwrap(),
                     ),
@@ -9376,13 +9500,13 @@ impl ViewerApp {
         };
         // 未覆盖字段跟随的上级值：分组跟默认，会员跟分组。
         let inherited_sets: [crate::odds::OddsSet; 3] = match &scope {
-            OddsScope::Member(_) => [
+            OddsScope::Member { key, .. } => [
                 self.odds_draft
-                    .group_effective(member_group.as_deref(), 0),
+                    .member_inherited(key, member_group.as_deref(), 0),
                 self.odds_draft
-                    .group_effective(member_group.as_deref(), 1),
+                    .member_inherited(key, member_group.as_deref(), 1),
                 self.odds_draft
-                    .group_effective(member_group.as_deref(), 2),
+                    .member_inherited(key, member_group.as_deref(), 2),
             ],
             _ => self.odds_draft.default.clone(),
         };
@@ -9419,17 +9543,17 @@ impl ViewerApp {
                 let combo_text = match &self.odds_scope {
                     OddsScope::Default => "默认（未匹配分组 / 会员）".to_string(),
                     OddsScope::Group(name) => format!("分组：{name}"),
-                    OddsScope::Member(key) => self
-                        .odds_group_for_identity(key)
-                        .map(|name| format!("分组：{name}"))
-                        .unwrap_or_else(|| {
+                    OddsScope::Member { group, key } => match group {
+                        Some(name) => format!("分组：{name}"),
+                        None => {
                             // 会员不在任何分组里（旧数据 / 复制产生）：直接显示会员名。
                             let data = match &self.state {
                                 State::Ready(d) => Some(&**d),
                                 _ => None,
                             };
                             format!("会员：{}", member_key_label(key, data))
-                        }),
+                        }
+                    },
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("编辑对象").size(12.0).color(TEXT));
@@ -9456,7 +9580,7 @@ impl ViewerApp {
                 let editor_group = match &self.odds_scope {
                     OddsScope::Default => None,
                     OddsScope::Group(name) => Some(name.clone()),
-                    OddsScope::Member(key) => self.odds_group_for_identity(key),
+                    OddsScope::Member { group, .. } => group.clone(),
                 };
                 if let Some(group) = &editor_group {
                     let tags = group_tags.get(group);
@@ -9467,7 +9591,8 @@ impl ViewerApp {
                             for (identity, label) in tags {
                                 let selected = matches!(
                                     &self.odds_scope,
-                                    OddsScope::Member(k) if k == identity
+                                    OddsScope::Member { group: Some(g), key: k }
+                                        if g == group && k == identity
                                 );
                                 if odds_member_tag(ui, label, selected)
                                     .on_hover_text(
@@ -9478,7 +9603,10 @@ impl ViewerApp {
                                     self.odds_scope = if selected {
                                         OddsScope::Group(group.clone())
                                     } else {
-                                        OddsScope::Member(identity.clone())
+                                        OddsScope::Member {
+                                            group: Some(group.clone()),
+                                            key: identity.clone(),
+                                        }
                                     };
                                 }
                             }
@@ -9507,8 +9635,6 @@ impl ViewerApp {
                         }
                     }
                     ui.separator();
-                    ui.checkbox(&mut self.odds_only_modified, "只看已修改");
-                    ui.separator();
                     if matches!(&scope, OddsScope::Default) {
                         ui.label(RichText::new("基础配置").size(10.5).color(SUB));
                     } else {
@@ -9535,7 +9661,7 @@ impl ViewerApp {
                         self.odds_copy_open = true;
                         self.odds_copy_targets.clear();
                     }
-                    if matches!(&scope, OddsScope::Member(_))
+                    if matches!(&scope, OddsScope::Member { .. })
                         && ui
                             .add(tiny_button("删除该会员覆盖", RED))
                             .on_hover_text("删除后该会员重新使用分组 / 默认赔率")
@@ -9552,7 +9678,7 @@ impl ViewerApp {
                         .size(10.5)
                         .color(SUB),
                     );
-                } else if matches!(&scope, OddsScope::Member(_)) {
+                } else if matches!(&scope, OddsScope::Member { .. }) {
                     ui.label(
                         RichText::new(
                             "会员覆盖优先于分组；未修改的字段自动跟随分组 / 默认。",
@@ -9667,20 +9793,6 @@ impl ViewerApp {
                                 }
                                 let region = self.odds_region.min(2);
                                 for field in fields {
-                                    let owned_any = scope_masks
-                                        .as_ref()
-                                        .map(|m| {
-                                            (0..3).any(|r| {
-                                                m[r].is_owned(field.key)
-                                            })
-                                        })
-                                        .unwrap_or(false);
-                                    if self.odds_only_modified
-                                        && scope_masks.is_some()
-                                        && !owned_any
-                                    {
-                                        continue;
-                                    }
                                     let owned_here = scope_masks
                                         .as_ref()
                                         .map(|m| m[region].is_owned(field.key))
@@ -9742,7 +9854,7 @@ impl ViewerApp {
                                                     ("默认".to_string(), SUB)
                                                 }
                                             }
-                                            OddsScope::Member(_) => {
+                                            OddsScope::Member { .. } => {
                                                 if owned_here {
                                                     ("已改".to_string(), ORANGE)
                                                 } else if let Some(g) = &member_group {
@@ -9815,10 +9927,14 @@ impl ViewerApp {
                     self.odds_draft.group_owned.insert(name.clone(), m);
                 }
             }
-            OddsScope::Member(key) => {
-                self.odds_draft.members.insert(key.clone(), scope_sets);
+            OddsScope::Member { group, key } => {
+                let store_key = match group {
+                    Some(name) => crate::odds::scoped_member_key(name, key),
+                    None => key.clone(),
+                };
+                self.odds_draft.members.insert(store_key.clone(), scope_sets);
                 if let Some(m) = scope_masks {
-                    self.odds_draft.member_owned.insert(key.clone(), m);
+                    self.odds_draft.member_owned.insert(store_key, m);
                 }
             }
         }
@@ -9827,12 +9943,17 @@ impl ViewerApp {
         let scope_text = match &self.odds_scope {
             OddsScope::Default => "默认（未匹配分组 / 会员）".to_string(),
             OddsScope::Group(name) => format!("分组：{name}"),
-            OddsScope::Member(key) => {
+            OddsScope::Member { group, key } => {
                 let data = match &self.state {
                     State::Ready(d) => Some(&**d),
                     _ => None,
                 };
-                format!("会员：{}", member_key_label(key, data))
+                match group {
+                    Some(name) => {
+                        format!("分组：{name} / 会员：{}", member_key_label(key, data))
+                    }
+                    None => format!("会员：{}", member_key_label(key, data)),
+                }
             }
         };
 
@@ -9926,7 +10047,7 @@ impl ViewerApp {
                     self.odds_copy_targets.iter().cloned().collect();
                 keys.sort();
                 // 来源本人不覆盖。
-                if let OddsScope::Member(src) = &self.odds_scope {
+                if let OddsScope::Member { key: src, .. } = &self.odds_scope {
                     keys.retain(|key| key != src);
                 }
                 for key in &keys {
@@ -9936,7 +10057,11 @@ impl ViewerApp {
                         .insert(key.clone(), crate::odds::all_masks());
                 }
                 if let Some(first) = keys.first() {
-                    self.odds_scope = OddsScope::Member(first.clone());
+                    // 复制写入的是全局会员覆盖（对目标的所有分组生效）。
+                    self.odds_scope = OddsScope::Member {
+                        group: None,
+                        key: first.clone(),
+                    };
                 }
                 // 立即写盘，不等下一帧的自动保存，确保复制结果马上生效。
                 self.persist_odds();
@@ -9949,10 +10074,17 @@ impl ViewerApp {
 
         if delete_member {
             let mut fallback_group = None;
-            if let OddsScope::Member(name) = self.odds_scope.clone() {
-                fallback_group = self.odds_group_for_identity(&name);
-                self.odds_draft.members.remove(&name);
-                self.odds_draft.member_owned.remove(&name);
+            if let OddsScope::Member { group, key } = self.odds_scope.clone() {
+                let store_key = match &group {
+                    Some(name) => crate::odds::scoped_member_key(name, &key),
+                    None => key.clone(),
+                };
+                self.odds_draft.members.remove(&store_key);
+                self.odds_draft.member_owned.remove(&store_key);
+                // 旧版全局会员覆盖也一起删掉，避免「删了还在生效」。
+                self.odds_draft.members.remove(&key);
+                self.odds_draft.member_owned.remove(&key);
+                fallback_group = group.or_else(|| self.odds_group_for_identity(&key));
             }
             self.odds_dirty = true;
             // 删掉会员覆盖后回到它所属的分组；没有分组才回默认。
@@ -10850,6 +10982,13 @@ impl ViewerApp {
         self.last_update.clear();
         self.orders_state = OrdersState::Loading("正在读取消息…".to_string());
 
+        // 转换所需的数据先快照下来：导入线程读完消息后直接在这里转换，
+        // 避免 UI 线程拿到几千条后逐条转换造成明显卡顿。
+        let keywords = self.keywords.clone();
+        let replacements = self.replacements.clone();
+        let order_edits = self.order_edits.clone();
+        let doubt_cleared = self.doubt_cleared.clone();
+
         let (tx, rx) = channel();
         self.import_rx = Some(rx);
         let ctx2 = ctx.clone();
@@ -10862,7 +11001,74 @@ impl ViewerApp {
             };
             match messages::run(&req, &status) {
                 Ok(res) => {
-                    let _ = tx.send(ImportMsg::Done(Box::new(res)));
+                    let rows = &res.rows;
+                    let convert_one = |r: &MsgRow| -> Option<(EditKey, ConvertOutput)> {
+                        // 撤回提示 / 引用 / 链接 / 图片不会进注单列表，不必转换。
+                        if matches!(r.kind.as_str(), "撤回" | "引用" | "链接" | "图片") {
+                            return None;
+                        }
+                        let key = edit_key(r);
+                        let content = lookup_keyed(&order_edits, &key)
+                            .cloned()
+                            .unwrap_or_else(|| r.content.clone());
+                        let mut conv = safe_convert(&content, &keywords, &replacements);
+                        let cleared = doubt_cleared.contains(&key)
+                            || (key.3 != 0
+                                && doubt_cleared.contains(&edits::legacy_key(&key)));
+                        if !conv.invalid && cleared {
+                            conv.doubtful = false;
+                            conv.reasons.clear();
+                        }
+                        Some((key, conv))
+                    };
+
+                    // 数据多时按 CPU 核数并行转换；少量数据串行并显示进度。
+                    let workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        .clamp(1, 4);
+                    let conversions: HashMap<EditKey, ConvertOutput> =
+                        if rows.len() < 128 || workers == 1 {
+                            status(format!("正在转换注单… 0/{}", rows.len()));
+                            let mut map = HashMap::with_capacity(rows.len());
+                            for (i, r) in rows.iter().enumerate() {
+                                if let Some((k, c)) = convert_one(r) {
+                                    map.insert(k, c);
+                                }
+                                if i % 200 == 0 {
+                                    status(format!("正在转换注单… {}/{}", i, rows.len()));
+                                }
+                            }
+                            map
+                        } else {
+                            status(format!("正在转换注单… 共 {} 条", rows.len()));
+                            std::thread::scope(|scope| {
+                                let convert_one = &convert_one;
+                                let mut handles = Vec::with_capacity(workers);
+                                for w in 0..workers {
+                                    handles.push(scope.spawn(move || {
+                                        let mut map = HashMap::new();
+                                        for (i, r) in rows.iter().enumerate() {
+                                            if i % workers != w {
+                                                continue;
+                                            }
+                                            if let Some((k, c)) = convert_one(r) {
+                                                map.insert(k, c);
+                                            }
+                                        }
+                                        map
+                                    }));
+                                }
+                                let mut all = HashMap::with_capacity(rows.len());
+                                for h in handles {
+                                    if let Ok(m) = h.join() {
+                                        all.extend(m);
+                                    }
+                                }
+                                all
+                            })
+                        };
+                    let _ = tx.send(ImportMsg::Done(Box::new(res), Box::new(conversions)));
                 }
                 Err(e) => {
                     let _ = tx.send(ImportMsg::Failed(e));
@@ -11996,6 +12202,16 @@ fn member_identity(chat: &str, sender: &str) -> String {
     format!("m:{chat}:{sender}")
 }
 
+/// 某个分组是否包含这个会员（群成员按「群会话 + 成员」，联系人按会话）。
+fn identity_in_group(g: &MemberGroup, chat: &str, sender: &str) -> bool {
+    if chat.ends_with("@chatroom") {
+        g.members
+            .contains(&(chat.to_string(), sender.to_string()))
+    } else {
+        g.contacts.contains(chat)
+    }
+}
+
 /// 成员条上的成员 → 赔率覆盖使用的「来源身份」键。
 ///
 /// 联系人会话的发送人就是会话本身；群成员用（群会话, 成员）二元组。
@@ -12049,6 +12265,9 @@ fn identity_label(chat: &str, sender: &str, nick: &str, data: Option<&AppData>) 
 
 /// 已保存的会员覆盖键 → 显示名。旧版按昵称保存的键原样显示。
 fn member_key_label(key: &str, data: Option<&AppData>) -> String {
+    if let Some((group, identity)) = crate::odds::split_scoped_member_key(key) {
+        return format!("{}（{}）", member_key_label(identity, data), group);
+    }
     match identity_parts(key) {
         Some((chat, sender)) => identity_label(chat, sender, "", data),
         None => key.to_string(),
@@ -15368,13 +15587,15 @@ fn reference_card(ui: &mut egui::Ui, row: &MsgRow) -> ReferenceCardAction {
 }
 
 fn count_text_pill(ui: &mut egui::Ui, text: &str) {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), MUTED);
-    let pad = Vec2::new(7.0, 1.0);
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        FontId::proportional(bs(11.0)),
+        MUTED,
+    );
+    let pad = Vec2::new(bs(7.0), bs(1.0));
     let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(10), BILL_HEAD);
+        .rect_filled(rect, CornerRadius::same(bs(10.0) as u8), BILL_HEAD);
     ui.painter().galley(rect.min + pad, galley, MUTED);
 }
 
@@ -15660,6 +15881,7 @@ fn risk_column_body(
     rows: &[crate::risk::PanelRow],
     row_h: f32,
     with_risk: bool,
+    empty_hint: Option<&str>,
 ) {
     let total: f32 = widths.iter().sum();
     ui.set_min_width(total);
@@ -15667,12 +15889,12 @@ fn risk_column_body(
     // 会把 14px 的行撑成 21px，49 行当场溢出。
     ui.spacing_mut().item_spacing = Vec2::ZERO;
     if rows.is_empty() {
-        let empty = match list {
+        let empty = empty_hint.unwrap_or(match list {
             crate::risk::PanelList::LianXiao => "该区没有连肖记录",
             crate::risk::PanelList::Special => "该区没有特码记录",
             crate::risk::PanelList::FlatSpecial => "该区没有平特记录",
             crate::risk::PanelList::FlatNumber => "该区没有平码记录",
-        };
+        });
         let (rect, _) = ui.allocate_exact_size(Vec2::new(total, 64.0), Sense::hover());
         ui.painter().text(
             rect.center(),
@@ -16141,6 +16363,26 @@ fn risk_xiaoma_row(
     }
 }
 
+/// 出账单内容区的整体缩放：表格、字号、行高一起按比例缩小，
+/// 页头（标题 / 对账 / 导出图片 / 开奖）保持原大小。
+const BILL_SCALE: f32 = 0.9;
+
+/// 金额格 / 中奖格内部的文字与徽章单独一档：表格整体缩小后，这两类内容
+/// 保持原字号，避免「港 / 老」和玩法徽章太小看不清。
+const BILL_CELL_SCALE: f32 = 1.0;
+
+fn bs(v: f32) -> f32 {
+    v * BILL_SCALE
+}
+
+fn cs(v: f32) -> f32 {
+    v * BILL_CELL_SCALE
+}
+
+fn bi(v: i8) -> i8 {
+    (v as f32 * BILL_SCALE).round() as i8
+}
+
 fn bill_block_ui(
     ui: &mut egui::Ui,
     block: &LedgerBillBlock,
@@ -16151,21 +16393,21 @@ fn bill_block_ui(
     let resp = egui::Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, Color32::from_rgb(0xE2, 0xE8, 0xF0)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 10))
+        .corner_radius(CornerRadius::same(bs(10.0) as u8))
+        .inner_margin(Margin::symmetric(bi(12), bi(10)))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(&block.name)
-                        .font(bold_font(16.5))
+                        .font(bold_font(bs(16.5)))
                         .color(TEXT),
                 );
                 count_text_pill(ui, &format!("{} 批", block.rows.len()));
             });
-            ui.add_space(2.0);
+            ui.add_space(bs(2.0));
             hairline(ui);
-            ui.add_space(8.0);
+            ui.add_space(bs(8.0));
             egui::ScrollArea::horizontal()
                 .id_salt(format!("bill_block_{index}_{}", block.name))
                 .show(ui, |ui| {
@@ -16227,11 +16469,11 @@ fn bill_block_ui(
                                             clicked = hit;
                                         }
                                         if ci + 1 == total_chunks {
-                                            ui.add_space(4.0);
+                                            ui.add_space(bs(4.0));
                                             totals_box(ui, amount, win, rebate, w);
                                         }
                                     });
-                                    ui.add_space(12.0);
+                                    ui.add_space(bs(12.0));
                                 }
                             }
                         } else {
@@ -16264,7 +16506,7 @@ fn bill_block_ui(
                                 if hit.is_some() {
                                     clicked = hit;
                                 }
-                                ui.add_space(12.0);
+                                ui.add_space(bs(12.0));
                             }
                         }
                     });
@@ -16308,10 +16550,11 @@ fn draw_bill_table(
     table_id: usize,
 ) -> (f32, Option<usize>) {
     let p = ui.painter();
-    let hdr_font = bold_font(12.5);
-    let no_font = FontId::proportional(13.0);
-    let amount_font = bold_font(14.0);
-    let small_font = FontId::proportional(11.5);
+    let hdr_font = bold_font(bs(12.5));
+    let no_font = FontId::proportional(bs(13.0));
+    // 金额格 / 中奖格内部文字按单独一档计算宽度。
+    let amount_font = bold_font(cs(14.0));
+    let small_font = FontId::proportional(bs(11.5));
 
     let mut no_w = text_width(p, "#", &hdr_font);
     let mut amt_w = text_width(p, "金额", &hdr_font);
@@ -16322,26 +16565,26 @@ fn draw_bill_table(
         win_w = win_w.max(win_content_width(p, row.win, &row.breakdown));
     }
     if let Some((amount, special)) = subtotal {
-        amt_w = amt_w.max(text_width(p, &fmt_money(amount), &bold_font(14.0)));
+        amt_w = amt_w.max(text_width(p, &fmt_money(amount), &bold_font(bs(14.0))));
         let sub = text_width(p, "特码 ", &small_font)
-            + text_width(p, &fmt_money(special), &bold_font(13.5));
+            + text_width(p, &fmt_money(special), &bold_font(bs(13.5)));
         win_w = win_w.max(sub);
     }
     // 列宽 = 最宽内容 + 约 1 个中文字，再留一点内边距。
-    let no_w = (no_w + 22.0).max(44.0);
-    let amt_w = (amt_w + 28.0).max(78.0);
-    let mut win_w = (win_w + 28.0).max(98.0);
+    let no_w = (no_w + bs(22.0)).max(bs(44.0));
+    let amt_w = (amt_w + bs(28.0)).max(bs(78.0));
+    let mut win_w = (win_w + bs(28.0)).max(bs(98.0));
     if let Some(title) = cat_title {
-        let need = text_width(p, title, &bold_font(13.5)) + 24.0;
+        let need = text_width(p, title, &bold_font(bs(13.5))) + bs(24.0);
         if need > no_w + amt_w + win_w {
             win_w = need - no_w - amt_w;
         }
     }
     let w = no_w + amt_w + win_w;
-    let cat_h = if cat_title.is_some() { 22.0 } else { 0.0 };
-    let head_h = 26.0;
-    let row_h = 26.0;
-    let sub_h = if subtotal.is_some() { 26.0 } else { 0.0 };
+    let cat_h = if cat_title.is_some() { bs(22.0) } else { 0.0 };
+    let head_h = bs(26.0);
+    let row_h = bs(26.0);
+    let sub_h = if subtotal.is_some() { bs(26.0) } else { 0.0 };
     let h = cat_h
         + head_h
         + (rows.len() + pad_rows) as f32 * row_h
@@ -16364,7 +16607,7 @@ fn draw_bill_table(
             r.center(),
             Align2::CENTER_CENTER,
             title,
-            bold_font(13.5),
+            bold_font(bs(13.5)),
             Color32::from_rgb(0x17, 0x32, 0x4D),
         );
         y += cat_h;
@@ -16375,7 +16618,7 @@ fn draw_bill_table(
     p.rect_filled(r, CornerRadius::ZERO, BILL_HEAD);
     for (x, t) in [(x0, "#"), (x1, "金额"), (x2, "中奖")] {
         p.text(
-            egui::pos2(x + 8.0, y + head_h / 2.0),
+            egui::pos2(x + bs(8.0), y + head_h / 2.0),
             Align2::LEFT_CENTER,
             t,
             hdr_font.clone(),
@@ -16402,7 +16645,7 @@ fn draw_bill_table(
             clicked = Some(row.idx);
         }
         let box_rect =
-            egui::Rect::from_center_size(cell.center(), Vec2::new(24.0, 18.0));
+            egui::Rect::from_center_size(cell.center(), Vec2::new(bs(24.0), bs(18.0)));
         p.rect_filled(box_rect, CornerRadius::same(4), Color32::WHITE);
         p.rect_stroke(
             box_rect,
@@ -16438,7 +16681,7 @@ fn draw_bill_table(
             egui::pos2((x0 + x1) / 2.0, y + sub_h / 2.0),
             Align2::CENTER_CENTER,
             "小计",
-            bold_font(13.5),
+            bold_font(bs(13.5)),
             BILL_TEXT,
         );
         draw_number_cell_at(p, x1, x2, y, sub_h, amount, MONEY_BLUE);
@@ -16456,7 +16699,7 @@ fn draw_bill_table(
             &fmt_money(special),
             0.0,
             egui::TextFormat {
-                font_id: bold_font(13.5),
+                font_id: bold_font(bs(13.5)),
                 color: SPECIAL_RED,
                 ..Default::default()
             },
@@ -16467,7 +16710,7 @@ fn draw_bill_table(
             egui::pos2(x3, y + sub_h),
         ));
         clip.galley(
-            egui::pos2(x2 + 8.0, y + sub_h / 2.0 - g.size().y / 2.0),
+            egui::pos2(x2 + bs(8.0), y + sub_h / 2.0 - g.size().y / 2.0),
             g,
             SPECIAL_RED,
         );
@@ -16494,18 +16737,18 @@ fn stake_cell_width(
     old: f64,
     main_font: &FontId,
 ) -> f32 {
-    let small = FontId::proportional(11.5);
-    let tag = bold_font(11.5);
+    let small = FontId::proportional(cs(11.5));
+    let tag = bold_font(cs(11.5));
     let mut w = text_width(p, &fmt_money(amount), main_font);
     for (ch, v) in [("港", hk), ("老", old)] {
         if v <= 0.0 {
             continue;
         }
-        // 2px 段间距 +「()」+ 徽章（字宽 + 左右各 2px 内边距/边框）+ 金额
-        w += 2.0
+        // 段间距 +「()」+ 徽章（字宽 + 左右内边距/边框）+ 金额
+        w += bs(2.0)
             + text_width(p, "(", &small)
             + text_width(p, ch, &tag)
-            + 4.0
+            + cs(4.0)
             + text_width(p, &fmt_money(v), &small)
             + text_width(p, ")", &small);
     }
@@ -16532,9 +16775,9 @@ fn draw_stake_cell_at(
         egui::pos2(x1, y + h),
     ));
     let cy = y + h / 2.0;
-    let main_font = bold_font(14.0);
+    let main_font = bold_font(cs(14.0));
     let main = fmt_money(amount);
-    let mut pen = x0 + 8.0;
+    let mut pen = x0 + bs(8.0);
     clip.text(
         egui::pos2(pen, cy),
         Align2::LEFT_CENTER,
@@ -16544,8 +16787,8 @@ fn draw_stake_cell_at(
     );
     pen += text_width(p, &main, &main_font);
 
-    let small = FontId::proportional(11.5);
-    let tag_font = bold_font(11.5);
+    let small = FontId::proportional(cs(11.5));
+    let tag_font = bold_font(cs(11.5));
     for (ch, v, fg, border) in [
         ("港", hk, TAG_HK, TAG_HK_BORDER),
         ("老", old, TAG_OLD, TAG_OLD_BORDER),
@@ -16553,14 +16796,14 @@ fn draw_stake_cell_at(
         if v <= 0.0 {
             continue;
         }
-        pen += 2.0;
+        pen += bs(2.0);
         clip.text(egui::pos2(pen, cy), Align2::LEFT_CENTER, "(", small.clone(), MUTED);
         pen += text_width(p, "(", &small);
 
         let tag_w = text_width(p, ch, &tag_font);
         let r = egui::Rect::from_center_size(
             egui::pos2(pen + tag_w / 2.0, cy),
-            egui::vec2(tag_w + 4.0, (h - 10.0).min(15.0)),
+            egui::vec2(tag_w + cs(4.0), (h - cs(10.0)).min(cs(15.0))),
         );
         clip.rect_filled(r, CornerRadius::same(2), Color32::WHITE);
         clip.rect_stroke(
@@ -16570,7 +16813,7 @@ fn draw_stake_cell_at(
             egui::StrokeKind::Inside,
         );
         clip.text(r.center(), Align2::CENTER_CENTER, ch, tag_font.clone(), fg);
-        pen += tag_w + 4.0;
+        pen += tag_w + cs(4.0);
 
         let num = fmt_money(v);
         clip.text(egui::pos2(pen, cy), Align2::LEFT_CENTER, &num, small.clone(), MUTED);
@@ -16594,10 +16837,10 @@ fn draw_number_cell_at(
         egui::pos2(x1, y + h),
     ));
     clip.text(
-        egui::pos2(x0 + 8.0, y + h / 2.0),
+        egui::pos2(x0 + bs(8.0), y + h / 2.0),
         Align2::LEFT_CENTER,
         fmt_money(v),
-        bold_font(14.0),
+        bold_font(bs(14.0)),
         color,
     );
 }
@@ -16617,13 +16860,13 @@ fn badge_style(label: &str) -> (String, Color32, Color32) {
     )
 }
 
-const BADGE_FONT: f32 = 10.5;
-const BADGE_PAD_X: f32 = 3.0;
-const BADGE_HEIGHT: f32 = 15.0;
-const BADGE_GAP: f32 = 3.0;
+const BADGE_FONT: f32 = 10.5 * BILL_CELL_SCALE;
+const BADGE_PAD_X: f32 = 3.0 * BILL_CELL_SCALE;
+const BADGE_HEIGHT: f32 = 15.0 * BILL_CELL_SCALE;
+const BADGE_GAP: f32 = 3.0 * BILL_CELL_SCALE;
 
 fn badge_box_width(p: &egui::Painter, display: &str) -> f32 {
-    text_width(p, display, &bold_font(BADGE_FONT)) + BADGE_PAD_X * 2.0 + 2.0
+    text_width(p, display, &bold_font(BADGE_FONT)) + BADGE_PAD_X * 2.0 + cs(2.0)
 }
 
 fn breakdown_text_width(
@@ -16653,11 +16896,11 @@ fn win_content_width(
     win: f64,
     entries: &[(String, f64, f64)],
 ) -> f32 {
-    let main = text_width(p, &fmt_money(win), &bold_font(14.0));
+    let main = text_width(p, &fmt_money(win), &bold_font(cs(14.0)));
     if win <= 0.0 || entries.is_empty() {
         main
     } else {
-        main + breakdown_text_width(p, entries, &FontId::proportional(11.5))
+        main + breakdown_text_width(p, entries, &FontId::proportional(cs(11.5)))
     }
 }
 
@@ -16677,20 +16920,20 @@ fn draw_win_cell_at(
     let cy = y + h / 2.0;
     let main_color = if win > 0.0 { MONEY_GREEN } else { MUTED };
     let main = fmt_money(win);
-    let mut pen = x0 + 8.0;
+    let mut pen = x0 + bs(8.0);
     clip.text(
         egui::pos2(pen, cy),
         Align2::LEFT_CENTER,
         &main,
-        bold_font(14.0),
+        bold_font(cs(14.0)),
         main_color,
     );
-    pen += text_width(p, &main, &bold_font(14.0));
+    pen += text_width(p, &main, &bold_font(cs(14.0)));
     if win <= 0.0 || entries.is_empty() {
         return;
     }
 
-    let small = FontId::proportional(11.5);
+    let small = FontId::proportional(cs(11.5));
     let badge_font = bold_font(BADGE_FONT);
     clip.text(
         egui::pos2(pen, cy),
@@ -16761,24 +17004,24 @@ fn win_band(
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 4))
+        .corner_radius(CornerRadius::same(bs(6.0) as u8))
+        .inner_margin(Margin::symmetric(bi(10), bi(4)))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(title)
-                        .font(bold_font(13.5))
+                        .font(bold_font(bs(13.5)))
                         .color(Color32::from_rgb(0x47, 0x55, 0x69)),
                 );
                 let mut values: Vec<_> =
                     items.iter().filter(|(_, v)| **v > 0.0).collect();
                 values.sort_by_key(|(k, _)| play_order(k));
                 for (label, value) in values {
-                    ui.label(RichText::new(label).size(13.0).color(BILL_TEXT));
+                    ui.label(RichText::new(label).size(bs(13.0)).color(BILL_TEXT));
                     ui.label(
                         RichText::new(fmt_money(*value))
-                            .font(bold_font(14.0))
+                            .font(bold_font(bs(14.0)))
                             .color(MONEY_GREEN),
                     );
                 }
@@ -16791,8 +17034,8 @@ fn totals_bar(ui: &mut egui::Ui, amount: f64, win: f64, rebate: f64) {
     egui::Frame::new()
         .fill(TOTALS_BG)
         .stroke(Stroke::new(1.0, BILL_LINE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 5))
+        .corner_radius(CornerRadius::same(bs(6.0) as u8))
+        .inner_margin(Margin::symmetric(bi(10), bi(5)))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -16808,15 +17051,15 @@ fn totals_bar(ui: &mut egui::Ui, amount: f64, win: f64, rebate: f64) {
                 ] {
                     ui.label(
                         RichText::new(label)
-                            .font(bold_font(13.5))
+                            .font(bold_font(bs(13.5)))
                             .color(Color32::from_rgb(0x1E, 0x29, 0x3B)),
                     );
                     ui.label(
                         RichText::new(fmt_money(value))
-                            .font(bold_font(14.0))
+                            .font(bold_font(bs(14.0)))
                             .color(color),
                     );
-                    ui.add_space(18.0);
+                    ui.add_space(bs(18.0));
                 }
             });
         });
@@ -16827,12 +17070,12 @@ fn totals_box(ui: &mut egui::Ui, amount: f64, win: f64, rebate: f64, width: f32)
     egui::Frame::new()
         .fill(SUBTOTAL_BG)
         .stroke(Stroke::new(1.0, Color32::from_rgb(0x94, 0xA3, 0xB8)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 4))
+        .corner_radius(CornerRadius::same(bs(6.0) as u8))
+        .inner_margin(Margin::symmetric(bi(10), bi(4)))
         .show(ui, |ui| {
-            // Frame 的内边距在内容宽度之外，减掉左右各 10px，让整个框
+            // Frame 的内边距在内容宽度之外，减掉左右内边距，让整个框
             // 和最后一列表格严格同宽。
-            ui.set_width((width - 20.0).max(120.0));
+            ui.set_width((width - bs(20.0)).max(bs(120.0)));
             for (label, value, color) in [
                 ("金额", amount, BILL_TEXT),
                 ("中奖", win, MONEY_GREEN),
@@ -16844,11 +17087,11 @@ fn totals_box(ui: &mut egui::Ui, amount: f64, win: f64, rebate: f64, width: f32)
                 ),
             ] {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).size(13.0).color(BILL_TEXT));
+                    ui.label(RichText::new(label).size(bs(13.0)).color(BILL_TEXT));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(fmt_money(value))
-                                .font(bold_font(13.5))
+                                .font(bold_font(bs(13.5)))
                                 .color(color),
                         );
                     });

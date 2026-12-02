@@ -243,7 +243,19 @@ fn static_attr(kw: &str) -> Option<&'static [u32]> {
     const RED_XIAO: &[u32] = &[1, 2, 7, 8, 12, 13, 18, 19, 23, 24];
     const BLUE_XIAO: &[u32] = &[3, 4, 9, 10, 14, 15, 20];
     const GREEN_XIAO: &[u32] = &[5, 6, 11, 16, 17, 21, 22];
+    // 五行：与参考项目 zodiacMap.ts 的 WUXING_NUMBER_MAP 一致；服务器没下发
+    // attrMap 时也能离线识别。
+    const JIN: &[u32] = &[4, 5, 12, 13, 26, 27, 34, 35, 42, 43];
+    const MU: &[u32] = &[8, 9, 16, 17, 24, 25, 38, 39, 46, 47];
+    const SHUI: &[u32] = &[1, 14, 15, 22, 23, 30, 31, 44, 45];
+    const HUO: &[u32] = &[2, 3, 10, 11, 18, 19, 32, 33, 40, 41, 48, 49];
+    const TU: &[u32] = &[6, 7, 20, 21, 28, 29, 36, 37];
     Some(match kw {
+        "金" => JIN,
+        "木" => MU,
+        "水" => SHUI,
+        "火" => HUO,
+        "土" => TU,
         "家禽" => JIAQIN,
         "野兽" => YESHOU,
         "红波" => RED,
@@ -629,8 +641,8 @@ pub fn evaluate(bet: &BetItem, draw: &RegionDraw, mul_sep: &str, odds: &OddsSet)
 
     match cat {
         Cat::Special => {
-            if covered_set.contains(&special) {
-                if bet.attr_total {
+            if bet.attr_total {
+                if covered_set.contains(&special) {
                     let multiplier = if special == 49 {
                         odds.value("special_attr_49")
                     } else {
@@ -640,17 +652,30 @@ pub fn evaluate(bet: &BetItem, draw: &RegionDraw, mul_sep: &str, odds: &OddsSet)
                     ev.odds = multiplier;
                     ev.win_stake = amount;
                     ev.win_amount = amount * multiplier;
-                } else {
+                }
+            } else {
+                // 每个明细项各算一注：同一个号码写了两遍、或生肖 / 尾数重叠
+                // 覆盖到特码时，中奖要重复计算，不能按去重后的号码集合只算一次。
+                let hits = tokens
+                    .iter()
+                    .filter(|t| token_numbers(t).contains(&special))
+                    .count();
+                if hits > 0 {
                     let multiplier = odds.value("special_number");
                     ev.hit = true;
                     ev.odds = multiplier;
-                    ev.win_stake = per_bet;
-                    ev.win_amount = per_bet * multiplier;
+                    ev.win_stake = per_bet * hits as f64;
+                    ev.win_amount = ev.win_stake * multiplier;
                 }
             }
         }
         Cat::FlatNumber => {
-            let hits = covered_set.intersection(&draw6).count();
+            // 同上：每个明细项（号码 / 尾数 / 生肖展开）各算一注，重复项重复计中奖。
+            let hits: usize = tokens
+                .iter()
+                .flat_map(|t| token_numbers(t))
+                .filter(|n| draw6.contains(n))
+                .count();
             if hits > 0 {
                 let multiplier = odds.value("flat_number");
                 ev.hit = true;
@@ -1029,6 +1054,38 @@ mod tests {
         assert_eq!(hit.win_amount, 4700.0);
         let miss = evaluate(&bet("特码", "01", 100.0, 1.0), &d, "拖", &odds());
         assert!(!miss.hit);
+    }
+
+    #[test]
+    fn duplicate_special_items_win_repeatedly() {
+        let d = draw(&[1, 2, 3, 4, 5, 6], 7);
+        let o = odds();
+        // 同一个号码写两遍：明细两注，中奖也赔两注。
+        let e = evaluate(&bet("特码", "07,07", 200.0, 2.0), &d, "拖", &o);
+        assert!(e.hit);
+        assert_eq!(e.win_stake, 200.0);
+        assert_eq!(e.win_amount, 200.0 * o.value("special_number"));
+        // 生肖 / 尾数展开后重叠覆盖到特码：每一项也都是独立的一注。
+        // 7尾(5 个号) + 07：bets = 6，每注 10，命中 2 项。
+        let e = evaluate(&bet("特码", "7尾,07", 60.0, 6.0), &d, "拖", &o);
+        assert!(e.hit);
+        assert_eq!(e.win_stake, 20.0);
+        assert_eq!(e.win_amount, 20.0 * o.value("special_number"));
+    }
+
+    #[test]
+    fn duplicate_flat_number_items_win_repeatedly() {
+        let d = draw(&[1, 2, 3, 4, 5, 6], 7);
+        let o = odds();
+        // 平码里同一号码写两遍：两注都中。
+        let e = evaluate(&bet("平码", "01,01", 200.0, 2.0), &d, "拖", &o);
+        assert!(e.hit);
+        assert_eq!(e.win_stake, 200.0);
+        assert_eq!(e.win_amount, 200.0 * o.value("flat_number"));
+        // 1尾 与 01 都覆盖 01：两项各算一注。
+        let e = evaluate(&bet("平码", "1尾,01", 60.0, 6.0), &d, "拖", &o);
+        assert!(e.hit);
+        assert_eq!(e.win_stake, 20.0);
     }
 
     #[test]
