@@ -57,19 +57,6 @@ impl MemberGroup {
         (self.contacts.len(), self.members.len())
     }
 
-    /// 用当前选择覆盖分组内容（整群选择没有分组维度，不参与）。
-    pub fn replace_selection(
-        &mut self,
-        contacts: &HashSet<String>,
-        members: &HashSet<(String, String)>,
-    ) {
-        self.contacts = contacts.clone();
-        self.members = members.clone();
-        // 上家只在仍是本组成员时保留。
-        self.upline_contacts.retain(|u| self.contacts.contains(u));
-        self.upline_members.retain(|k| self.members.contains(k));
-    }
-
     /// 这条消息是不是本组上家发的（联系人按 username，群成员按 (群, 成员)）。
     pub fn is_upline(&self, chat: &str, sender: &str) -> bool {
         self.upline_contacts.contains(sender)

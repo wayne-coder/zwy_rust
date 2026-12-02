@@ -292,6 +292,21 @@ pub(crate) fn attr_numbers(kw: &str) -> Option<Vec<u32>> {
         "小" => return Some((1..=24).collect()),
         "单" => return Some((1..=49).step_by(2).collect()),
         "双" => return Some((2..=48).step_by(2).collect()),
+        // 合数单双按各位数字之和的奇偶（与服务器默认 attrMap 的「合单 / 合双」一致）。
+        "合单" => {
+            return Some(
+                (1..=49)
+                    .filter(|n| (n / 10 + n % 10) % 2 == 1)
+                    .collect(),
+            );
+        }
+        "合双" => {
+            return Some(
+                (1..=49)
+                    .filter(|n| (n / 10 + n % 10) % 2 == 0)
+                    .collect(),
+            );
+        }
         _ => {}
     }
     static_attr(kw).map(|v| v.to_vec())
@@ -1259,5 +1274,19 @@ mod more_tests {
         assert!(e.hit);
         assert_eq!(e.win_stake, 10.0);
         assert!((e.win_amount - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn he_dan_he_shuang_expand_by_digit_sum_parity() {
+        // 服务器没下发 attrMap 时也要能展开「合单 / 合双」：按各位数字之和的奇偶。
+        let dan = attr_numbers("合单").expect("合单应能展开");
+        let shuang = attr_numbers("合双").expect("合双应能展开");
+        assert_eq!(dan.len(), 25);
+        assert_eq!(shuang.len(), 24);
+        for n in 1..=49u32 {
+            let odd = (n / 10 + n % 10) % 2 == 1;
+            assert_eq!(dan.contains(&n), odd, "{n}");
+            assert_eq!(shuang.contains(&n), !odd, "{n}");
+        }
     }
 }

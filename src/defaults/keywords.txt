@@ -6,6 +6,10 @@ kw	threeInThree	3中3
 kw	threeInThree	三星
 kw	threeInThree	3星
 kw	threeInThree	三种三
+kw	threeInThree	3🀄️三
+kw	threeInThree	3🀄️3
+kw	threeInThree	三🀄️三
+kw	threeInThree	三🀄️3
 kw	twoInTwo	二中二
 kw	twoInTwo	二中
 kw	twoInTwo	2中
@@ -14,6 +18,10 @@ kw	twoInTwo	二星
 kw	twoInTwo	2星
 kw	twoInTwo	双星
 kw	twoInTwo	两星
+kw	twoInTwo	二🀄️二
+kw	twoInTwo	2🀄️2
+kw	twoInTwo	2🀄️二
+kw	twoInTwo	二🀄️2
 kw	twoAllHit	二全中
 kw	twoAllHit	2全中
 kw	threeInTwo	三中二
@@ -111,6 +119,9 @@ kw	stakePrefix	一注
 kw	stakePrefix	每注
 kw	stakePrefix	1组
 kw	stakePrefix	个
+kw	stakePrefix	号
+kw	stakePrefix	每个号各
+kw	stakePrefix	每个号码
 kw	totalStake	总共
 kw	totalStake	合计
 kw	totalStake	共
@@ -125,6 +136,7 @@ kw	stakeSuffix	元
 kw	stakeSuffix	块
 kw	stakeSuffix	米
 kw	stakeSuffix	%
+kw	stakeSuffix	斤
 kw	multiLineStakePrefix	A
 kw	multiLineStakePrefix	a
 kw	hongKong	港

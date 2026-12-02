@@ -6,6 +6,10 @@ kw	threeInThree	3中3
 kw	threeInThree	三星
 kw	threeInThree	3星
 kw	threeInThree	三种三
+kw	threeInThree	3🀄️三
+kw	threeInThree	3🀄️3
+kw	threeInThree	三🀄️三
+kw	threeInThree	三🀄️3
 kw	twoInTwo	二中二
 kw	twoInTwo	二中
 kw	twoInTwo	2中
@@ -14,6 +18,10 @@ kw	twoInTwo	二星
 kw	twoInTwo	2星
 kw	twoInTwo	双星
 kw	twoInTwo	两星
+kw	twoInTwo	二🀄️二
+kw	twoInTwo	2🀄️2
+kw	twoInTwo	2🀄️二
+kw	twoInTwo	二🀄️2
 kw	twoAllHit	二全中
 kw	twoAllHit	2全中
 kw	threeInTwo	三中二
@@ -24,6 +32,7 @@ kw	specialNumber	特
 kw	flatNumber	平码
 kw	flatSpecial	平特
 kw	flatSpecial	一肖
+kw	flatSpecial	平肖
 kw	lianXiao2	二冲
 kw	lianXiao2	二肖
 kw	lianXiao2	二连肖
@@ -124,6 +133,7 @@ kw	totalStake	Z
 kw	totalStake	=
 kw	perGroupTotalStake	各包
 kw	perGroupTotalStake	包
+kw	perGroupTotalStake	各肖
 kw	stakeSuffix	元
 kw	stakeSuffix	块
 kw	stakeSuffix	米

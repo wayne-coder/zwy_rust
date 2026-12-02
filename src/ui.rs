@@ -575,6 +575,8 @@ pub struct ViewerApp {
     quote_original: Option<MsgRow>,
     /// 详情面板里正在编辑的原文
     edit_text: String,
+    /// 原文停手后自动提交的防抖计时点，以及对应的注单。
+    edit_autosubmit: Option<(Instant, OrderKey)>,
     /// 详情面板里正在编辑的注单时间
     edit_time: String,
     /// 原文右键菜单打开期间保留的选区。
@@ -905,6 +907,7 @@ impl ViewerApp {
             quote_fetch_delete: false,
             quote_original: None,
             edit_text: String::new(),
+            edit_autosubmit: None,
             edit_time: String::new(),
             ocr_rx: None,
             ocr_target: None,
@@ -1710,6 +1713,45 @@ impl ViewerApp {
         self.selected_order_key = Some(new_key);
         self.selected_order_row = Some(self.orders[i].clone());
         self.info_hit_cache.clear();
+    }
+
+    /// 保存当前原文并重新转换（「提交」按钮与停手自动提交共用）。
+    fn submit_order_edit(&mut self, row: &MsgRow) {
+        let text = self.edit_text.clone();
+        let key = edit_key(row);
+        let legacy = edits::legacy_key(&key);
+        // 改过原文后，原先的「取消存疑」标记不再适用。
+        let removed = self.doubt_cleared.remove(&key)
+            || (key.3 != 0 && self.doubt_cleared.remove(&legacy));
+        if removed {
+            doubt::save(&self.doubt_cleared);
+        }
+        let conv = safe_convert(&text, &self.keywords, &self.replacements);
+        self.auto_converted
+            .insert(edit_key(row), conv.clone());
+        self.converted = Some(conv);
+        self.save_order_edit(row, text);
+    }
+
+    /// 原文停手后自动提交（防抖）：到点且仍选中同一条注单时执行「提交」。
+    fn maybe_auto_submit_order(&mut self, ctx: &egui::Context) {
+        let Some((at, key)) = self.edit_autosubmit.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        if now < at {
+            // 停手等待期间没有输入事件，需要自己约下一次重绘。
+            ctx.request_repaint_after(at - now);
+            return;
+        }
+        self.edit_autosubmit = None;
+        // 已经切到别的注单：旧原文已随切换丢弃，不再提交。
+        if self.selected_order_key.as_ref() != Some(&key) {
+            return;
+        }
+        if let Some(row) = self.selected_order_row.clone() {
+            self.submit_order_edit(&row);
+        }
     }
 
     /// 保存详情面板里改过的时间，并同步列表行。
@@ -7161,24 +7203,8 @@ impl ViewerApp {
                                         .on_hover_text("保存修改后的原文并转换注单")
                                         .clicked()
                                         {
-                                            let text = self.edit_text.clone();
-                                            let key = edit_key(&row);
-                                            let legacy = edits::legacy_key(&key);
-                                            let removed = self.doubt_cleared.remove(&key)
-                                                || (key.3 != 0
-                                                    && self.doubt_cleared.remove(&legacy));
-                                            if removed {
-                                                doubt::save(&self.doubt_cleared);
-                                            }
-                                            let conv = safe_convert(
-                                                &text,
-                                                &self.keywords,
-                                                &self.replacements,
-                                            );
-                                            self.auto_converted
-                                                .insert(edit_key(&row), conv.clone());
-                                            self.converted = Some(conv);
-                                            self.save_order_edit(&row, text);
+                                            self.edit_autosubmit = None;
+                                            self.submit_order_edit(&row);
                                         }
                                     });
                                 });
@@ -7252,6 +7278,17 @@ impl ViewerApp {
                                                             .show(ui)
                                                     })
                                                     .inner;
+                                                // 用户改了原文：停手 500ms 后自动提交，省去再点「提交」。
+                                                if edit_out.response.changed() {
+                                                    if let Some(key) =
+                                                        self.selected_order_key.clone()
+                                                    {
+                                                        let wait = Duration::from_millis(500);
+                                                        self.edit_autosubmit =
+                                                            Some((Instant::now() + wait, key));
+                                                        ui.ctx().request_repaint_after(wait);
+                                                    }
+                                                }
                                                 // 文本框失去焦点（菜单打开）时 egui 会折叠选区，
                                                 // 菜单存续期间每帧用快照恢复，保证所有菜单项
                                                 // 都能拿到原来的选择范围。
@@ -8212,13 +8249,12 @@ impl ViewerApp {
 
     // ---------------- 会员分组 ----------------
 
-    /// 选定会员页顶部的分组管理条：新建、覆盖加入、仅选本组、成员管理、删除。
+    /// 选定会员页顶部的分组管理条：新建、添加、成员管理、删除；点整行选中分组。
     fn groups_bar(&mut self, ui: &mut egui::Ui) {
         let has_sel = !self.selected_contacts.is_empty() || !self.selected_members.is_empty();
         let mut create = false;
         let mut delete: Option<usize> = None;
         let mut apply: Option<usize> = None;
-        let mut overwrite: Option<usize> = None;
         let mut append: Option<usize> = None;
         let mut manage: Option<String> = None;
         let mut rename: Option<String> = None;
@@ -8246,7 +8282,7 @@ impl ViewerApp {
                 if self.groups.is_empty() {
                     ui.label(
                         RichText::new(
-                            "新建分组默认为空；勾选联系人 / 群成员后点「加入当前分组」覆盖进去。主页注单消息可按分组过滤。",
+                            "新建分组默认为空；勾选联系人 / 群成员后点该分组的「添加」加入进去。主页注单消息可按分组过滤。",
                         )
                         .size(11.5)
                         .color(SUB),
@@ -8261,54 +8297,51 @@ impl ViewerApp {
                     .show(ui, |ui| {
                         for (i, g) in self.groups.iter().enumerate() {
                             let (c, m) = g.counts();
-                            ui.horizontal(|ui| {
-                                let name = egui::Button::new(
-                                    RichText::new(&g.name).size(13.0).strong().color(TEXT),
-                                )
-                                .frame(false);
-                                if ui
-                                    .add(name)
-                                    .on_hover_text("选中本组：把该组成员勾选到会员树")
-                                    .clicked()
-                                {
-                                    apply = Some(i);
-                                }
-                                ui.label(
-                                    RichText::new(format!("联系人 {c} · 群成员 {m}"))
-                                        .size(11.5)
-                                        .color(SUB),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.add(tiny_button("删除", RED)).clicked() {
-                                        delete = Some(i);
-                                    }
-                                    if ui.add(tiny_button("改名", TEXT)).clicked() {
-                                        rename = Some(g.name.clone());
-                                    }
-                                    if ui.add(tiny_button("成员管理", TEXT)).clicked() {
-                                        manage = Some(g.name.clone());
-                                    }
-                                    if ui
-                                        .add_enabled(has_sel, tiny_button("追加本组", GREEN))
-                                        .on_disabled_hover_text("先勾选联系人 / 群成员（整群选择不会加入分组）")
-                                        .on_hover_text("把当前勾选追加进本组，原有成员保留")
-                                        .clicked()
-                                    {
-                                        append = Some(i);
-                                    }
-                                    if ui
-                                        .add_enabled(has_sel, tiny_button("覆盖本组", TEXT))
-                                        .on_disabled_hover_text("先勾选联系人 / 群成员（整群选择不会加入分组）")
-                                        .on_hover_text("用当前勾选替换本组全部成员")
-                                        .clicked()
-                                    {
-                                        overwrite = Some(i);
-                                    }
-                                    if ui.add(tiny_button("仅选本组", GREEN)).clicked() {
-                                        apply = Some(i);
-                                    }
+                            let mut action_clicked = false;
+                            let (_, row) =
+                                row_ui(ui, 32.0, Sense::click(), false, |ui| {
+                                    ui.label(
+                                        RichText::new(&g.name).size(13.0).strong().color(TEXT),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("联系人 {c} · 群成员 {m}"))
+                                            .size(11.5)
+                                            .color(SUB),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.add(tiny_button("删除", RED)).clicked() {
+                                            delete = Some(i);
+                                            action_clicked = true;
+                                        }
+                                        if ui.add(tiny_button("改名", TEXT)).clicked() {
+                                            rename = Some(g.name.clone());
+                                            action_clicked = true;
+                                        }
+                                        if ui.add(tiny_button("成员管理", TEXT)).clicked() {
+                                            manage = Some(g.name.clone());
+                                            action_clicked = true;
+                                        }
+                                        if ui
+                                            .add_enabled(has_sel, tiny_button("添加", GREEN))
+                                            .on_disabled_hover_text(
+                                                "先勾选联系人 / 群成员（整群选择不会加入分组）",
+                                            )
+                                            .on_hover_text(
+                                                "把当前勾选添加进本组，原有成员保留",
+                                            )
+                                            .clicked()
+                                        {
+                                            append = Some(i);
+                                            action_clicked = true;
+                                        }
+                                    });
                                 });
-                            });
+                            // 点整行选中该分组；点行内按钮时不触发。
+                            if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                                && !action_clicked
+                            {
+                                apply = Some(i);
+                            }
                         }
                     });
             });
@@ -8319,12 +8352,6 @@ impl ViewerApp {
             self.group_error = None;
             self.group_manage = None;
             self.group_delete = None;
-        }
-        if let Some(i) = overwrite {
-            self.groups[i].replace_selection(&self.selected_contacts, &self.selected_members);
-            groups::save(&self.groups);
-            // 分组内容变化会改变导入 / 监控来源。
-            self.selection_dirty = true;
         }
         if let Some(i) = append {
             let contacts = self.selected_contacts.clone();
@@ -8391,7 +8418,7 @@ impl ViewerApp {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(
-                        "新分组默认为空。创建后勾选联系人 / 群成员，点该分组的「加入当前分组」覆盖进去。",
+                        "新分组默认为空。创建后勾选联系人 / 群成员，点该分组的「添加」加入进去。",
                     )
                     .size(12.0)
                     .color(SUB),
@@ -8606,7 +8633,7 @@ impl ViewerApp {
                             ui.add_space(10.0);
                             ui.label(
                                 RichText::new(
-                                    "该分组还没有成员。关闭后在「选定会员」页勾选联系人 / 群成员，再点「加入当前分组」。",
+                                    "该分组还没有成员。关闭后在「选定会员」页勾选联系人 / 群成员，再点该分组的「添加」。",
                                 )
                                 .size(11.5)
                                 .color(SUB),
@@ -9377,38 +9404,47 @@ impl ViewerApp {
         let group_names: Vec<String> = self.groups.iter().map(|g| g.name.clone()).collect();
         // 会员 tag 与复制目标先算好（显示名要借 self.state），窗口闭包里只拿
         // 拥有所有权的数据，避免和 `&mut self` 冲突。
-        let (group_tags, copy_targets) = {
+        let (group_tags, copy_targets, name_of, nick_of) = {
             let data = match &self.state {
                 State::Ready(d) => Some(&**d),
                 _ => None,
             };
+            // 微信联系人 / 群成员 / 群名，用于把身份键翻译成可读名字。
+            let name_of: HashMap<String, String> =
+                data.map(build_name_map).unwrap_or_default();
+            // 注单里出现过的昵称：微信数据不全（群成员列表缺失 / 会员已退群）时兜底。
+            let mut nick_of: HashMap<String, String> = HashMap::new();
+            for r in &self.orders {
+                if r.nick.is_empty() {
+                    continue;
+                }
+                nick_of
+                    .entry(member_identity(&r.chat, &r.sender))
+                    .or_insert_with(|| r.nick.clone());
+            }
+
             // 每个分组的成员 tag：选中 tag = 编辑该会员，不选 = 编辑分组。
             let mut group_tags: HashMap<String, Vec<(String, String)>> = HashMap::new();
             for g in &self.groups {
                 let mut tags: Vec<(String, String)> = Vec::new();
                 for c in &g.contacts {
                     let identity = member_identity(c, c);
-                    let label = data
-                        .map(|d| display_of_contact(d, c))
-                        .unwrap_or_else(|| c.clone());
+                    let label = name_of
+                        .get(c)
+                        .filter(|s| !s.is_empty() && s.as_str() != c.as_str())
+                        .cloned()
+                        .or_else(|| nick_of.get(&identity).cloned())
+                        .unwrap_or_else(|| "未知会员".to_string());
                     tags.push((identity, label));
                 }
                 for (chat, member) in &g.members {
                     let identity = member_identity(chat, member);
-                    let label = data
-                        .and_then(|d| {
-                            d.groups
-                                .iter()
-                                .find(|dg| dg.username == *chat)
-                                .and_then(|dg| {
-                                    dg.members
-                                        .iter()
-                                        .find(|p| p.username == *member)
-                                        .map(|p| p.display_name.clone())
-                                })
-                        })
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| member.clone());
+                    let label = name_of
+                        .get(member)
+                        .filter(|s| !s.is_empty() && s.as_str() != member.as_str())
+                        .cloned()
+                        .or_else(|| nick_of.get(&identity).cloned())
+                        .unwrap_or_else(|| "未知会员".to_string());
                     tags.push((identity, label));
                 }
                 tags.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
@@ -9424,9 +9460,16 @@ impl ViewerApp {
                 let target_key = crate::odds::split_scoped_member_key(key)
                     .map(|(_, identity)| identity.to_string())
                     .unwrap_or_else(|| key.clone());
-                targets
-                    .entry(target_key.clone())
-                    .or_insert_with(|| member_key_label(&target_key, data));
+                if targets.contains_key(&target_key) {
+                    continue;
+                }
+                // 解析不出名字（会员已不在当前微信数据里）就不列出来，
+                // 避免复制弹窗里出现一串原始 wxid / 群会话 ID。
+                if let Some(label) =
+                    resolved_member_label(&target_key, data, &name_of, &nick_of)
+                {
+                    targets.insert(target_key, label);
+                }
             }
             for r in &self.orders {
                 if r.nick.is_empty() {
@@ -9448,7 +9491,7 @@ impl ViewerApp {
             }
             let mut copy_targets: Vec<(String, String)> = targets.into_iter().collect();
             copy_targets.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-            (group_tags, copy_targets)
+            (group_tags, copy_targets, name_of, nick_of)
         };
 
         let mut open = true;
@@ -9551,7 +9594,10 @@ impl ViewerApp {
                                 State::Ready(d) => Some(&**d),
                                 _ => None,
                             };
-                            format!("会员：{}", member_key_label(key, data))
+                            format!(
+                                "会员：{}",
+                                display_member_key(key, data, &name_of, &nick_of)
+                            )
                         }
                     },
                 };
@@ -9949,10 +9995,13 @@ impl ViewerApp {
                     _ => None,
                 };
                 match group {
-                    Some(name) => {
-                        format!("分组：{name} / 会员：{}", member_key_label(key, data))
+                    Some(name) => format!(
+                        "分组：{name} / 会员：{}",
+                        display_member_key(key, data, &name_of, &nick_of)
+                    ),
+                    None => {
+                        format!("会员：{}", display_member_key(key, data, &name_of, &nick_of))
                     }
-                    None => format!("会员：{}", member_key_label(key, data)),
                 }
             }
         };
@@ -11385,6 +11434,14 @@ impl Drop for ViewerApp {
         if groups::has_pending() {
             groups::save(&self.groups);
         }
+        // 原文还在防抖等待期就关窗：退出前把这次修改提交掉。
+        if let Some((_, key)) = self.edit_autosubmit.take() {
+            if self.selected_order_key.as_ref() == Some(&key) {
+                if let Some(row) = self.selected_order_row.clone() {
+                    self.submit_order_edit(&row);
+                }
+            }
+        }
         self.stop_monitor();
         loader::cleanup_temp();
     }
@@ -11409,6 +11466,8 @@ impl eframe::App for ViewerApp {
         self.poll_monitor();
         self.poll_ocr(&ctx);
         self.poll_quote_fetch(&ctx);
+        // 原文改完停手后自动提交（防抖），不用再点「提交」。
+        self.maybe_auto_submit_order(&ctx);
 
         egui::Panel::top("wv_header")
             .frame(
@@ -12234,44 +12293,85 @@ fn identity_label(chat: &str, sender: &str, nick: &str, data: Option<&AppData>) 
         let group = data.and_then(|d| d.groups.iter().find(|g| g.username == chat));
         let group_name = group
             .map(|g| g.name.clone())
-            .unwrap_or_else(|| chat.to_string());
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "群成员".to_string());
         let person = group
             .and_then(|g| g.members.iter().find(|p| p.username == sender))
             .map(|p| p.display_name.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if nick.is_empty() {
-                    sender.to_string()
-                } else {
-                    nick.to_string()
-                }
-            });
+            .filter(|s| !s.is_empty() && s != sender)
+            .or_else(|| (!nick.is_empty()).then(|| nick.to_string()))
+            .unwrap_or_else(|| "未知会员".to_string());
         format!("{person}（{group_name}）")
     } else {
         let person = data
             .and_then(|d| d.contacts.iter().find(|p| p.username == sender))
             .map(|p| p.display_name.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if nick.is_empty() {
-                    sender.to_string()
-                } else {
-                    nick.to_string()
-                }
-            });
+            .filter(|s| !s.is_empty() && s != sender)
+            .or_else(|| (!nick.is_empty()).then(|| nick.to_string()))
+            .unwrap_or_else(|| "未知会员".to_string());
         format!("{person}（联系人）")
     }
 }
 
-/// 已保存的会员覆盖键 → 显示名。旧版按昵称保存的键原样显示。
-fn member_key_label(key: &str, data: Option<&AppData>) -> String {
+/// 已保存的会员覆盖键 → 可读名字。
+///
+/// 解析顺序：微信联系人 / 群成员真名 → 同一身份在注单里出现过的昵称。
+/// 都找不到时返回 `None`（会员已不在当前微信数据里），调用方不应把原始
+/// wxid / 群会话 ID 显示给用户。旧版按昵称保存的键原样返回。
+fn resolved_member_label(
+    key: &str,
+    data: Option<&AppData>,
+    name_of: &HashMap<String, String>,
+    nick_of: &HashMap<String, String>,
+) -> Option<String> {
     if let Some((group, identity)) = crate::odds::split_scoped_member_key(key) {
-        return format!("{}（{}）", member_key_label(identity, data), group);
+        let name = resolved_member_label(identity, data, name_of, nick_of)?;
+        return Some(format!("{name}（{group}）"));
     }
-    match identity_parts(key) {
-        Some((chat, sender)) => identity_label(chat, sender, "", data),
-        None => key.to_string(),
+    let Some((chat, sender)) = identity_parts(key) else {
+        let key = key.trim();
+        // 旧版可能把原始 wxid / 群会话 ID 当成键存过，不能原样显示。
+        return (!key.is_empty() && !looks_like_raw_id(key)).then(|| key.to_string());
+    };
+    let person = name_of
+        .get(sender)
+        .filter(|s| !s.is_empty() && s.as_str() != sender)
+        .cloned()
+        .or_else(|| {
+            nick_of
+                .get(key)
+                .filter(|s| s.as_str() != sender)
+                .cloned()
+        })?;
+    if chat.ends_with("@chatroom") {
+        let group_name = data
+            .and_then(|d| d.groups.iter().find(|g| g.username == chat))
+            .map(|g| g.name.clone())
+            .or_else(|| name_of.get(chat).cloned())
+            .filter(|s| !s.is_empty());
+        Some(match group_name {
+            Some(group) => format!("{person}（{group}）"),
+            None => format!("{person}（群成员）"),
+        })
+    } else {
+        Some(format!("{person}（联系人）"))
     }
+}
+
+/// 显示用：解析不出名字时统一显示「未知会员」，绝不回退到原始 ID。
+fn display_member_key(
+    key: &str,
+    data: Option<&AppData>,
+    name_of: &HashMap<String, String>,
+    nick_of: &HashMap<String, String>,
+) -> String {
+    resolved_member_label(key, data, name_of, nick_of)
+        .unwrap_or_else(|| "未知会员".to_string())
+}
+
+/// 伪装的「名字」其实是原始微信 ID（wxid_xxx / 12345@chatroom）。
+fn looks_like_raw_id(s: &str) -> bool {
+    s.contains("wxid_") || s.contains("@chatroom")
 }
 
 fn build_name_map(data: &AppData) -> HashMap<String, String> {
@@ -12308,15 +12408,49 @@ fn group_filters(
 #[cfg(test)]
 mod tests {
     use super::{
-        check_draw_row, clear_orders, detail_content_lines, find_quote_in_rows,
-        find_quoted_image_index, find_revoke_target, group_filters, member_identity,
-        odds_identity_for_member, parse_draw_paste, prev_draw_box, quote_match_score,
-        revoke_actor, revoke_candidates, revoke_key_of, revoked_candidates,
-        source_from_groups, MemberKey,
+        check_draw_row, clear_orders, detail_content_lines, display_member_key,
+        find_quote_in_rows, find_quoted_image_index, find_revoke_target, group_filters,
+        member_identity, odds_identity_for_member, parse_draw_paste, prev_draw_box,
+        quote_match_score, resolved_member_label, revoke_actor, revoke_candidates,
+        revoke_key_of, revoked_candidates, source_from_groups, MemberKey,
     };
     use crate::model::{MemberGroup, MsgRow, QuoteRef};
     use eframe::egui;
     use std::collections::{HashMap, HashSet};
+
+    /// 复制赔率弹窗 / 编辑对象里的会员名：解析不出来时不能露出原始 wxid。
+    #[test]
+    fn unresolved_odds_member_falls_back_to_unknown_not_raw_id() {
+        let names: HashMap<String, String> = HashMap::new();
+        let mut nicks: HashMap<String, String> = HashMap::new();
+        let key = "m:123@chatroom:wxid_hidden";
+        assert_eq!(
+            display_member_key(key, None, &names, &nicks),
+            "未知会员"
+        );
+        assert!(resolved_member_label(key, None, &names, &nicks).is_none());
+
+        // 注单里出现过昵称：用昵称兜底，不显示 wxid。
+        nicks.insert(key.to_string(), "阿强".to_string());
+        assert_eq!(
+            display_member_key(key, None, &names, &nicks),
+            "阿强（群成员）"
+        );
+
+        // 旧版按昵称保存的键原样显示；但键本身就是原始 ID 时不能露出来。
+        assert_eq!(
+            display_member_key("阿强", None, &names, &nicks),
+            "阿强"
+        );
+        assert_eq!(
+            display_member_key("wxid_rawonly", None, &names, &nicks),
+            "未知会员"
+        );
+        assert_eq!(
+            display_member_key("12345@chatroom", None, &names, &nicks),
+            "未知会员"
+        );
+    }
 
     /// 成员条右键「设置赔率」用的身份键必须和注单结算时一致，
     /// 否则设置后的覆盖不会作用到这个会员的注单。

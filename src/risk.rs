@@ -1073,4 +1073,45 @@ mod tests {
             default_rows[0].risk
         );
     }
+
+    #[test]
+    fn xiaoma_total_matches_ledger_amount() {
+        // 小码风险的总投注（展开组合后逐注累加）必须等于总账用的注单总金额。
+        use crate::convert::convert;
+        let s = crate::keywords::KeywordSettings::default();
+        for raw in [
+            // 正常复式 / 生肖尾数 / 拖注重叠 / 合单（离线也要能展开）
+            "三中三 1,2,3,4 各10",
+            "三中三 马,5尾 各10",
+            "二中二 马拖5尾 各5",
+            "三中三 8尾拖蛇拖虎 各10",
+            "三中三 合单 各5",
+            "三中二 合双 各5",
+            "二全中 1,2,3 各5",
+            // 号码不够一档：组合数为 0，总账也不能再算这笔钱。
+            "三中三 1,2 各5",
+            "三中三 1,2 共20",
+            "二中二 1 各5",
+            "三中三 1拖1拖2 各10",
+            // 玩法头行 + 多行号码
+            "三中三 各10\n1,2,3\n4,5,6",
+        ] {
+            let out = convert(raw, &s);
+            let bets: Vec<BetRow> = out
+                .bets
+                .iter()
+                .map(|b| BetRow::new(b.clone(), "12:00:00"))
+                .collect();
+            let risk_total: f64 = xiaoma(&bets, &draws(), &OddsConfig::default(), None, "拖")
+                .iter()
+                .map(|r| r.stake)
+                .sum();
+            assert!(
+                (out.total_stake - risk_total).abs() < 1e-6,
+                "{raw:?}: 总账 {} vs 风险 {}",
+                out.total_stake,
+                risk_total
+            );
+        }
+    }
 }

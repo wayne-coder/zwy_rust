@@ -5,10 +5,9 @@
 //! - `GET  /api/v1/account`  `Authorization: Bearer <token>` → `{account}`
 //! - `POST /api/v1/password` `{oldPassword, newPassword}`（Bearer）→ `{token, account}`
 //!
-//! 令牌**只在内存**，不落盘；「记住密码」存 `<exe>/XZG_Data/.auth-remember`
-//! （exe 同级不可写时退回 `%LOCALAPPDATA%\WechatViewer`）。
-//! 服务端地址：`<exe>/ZWY_Data/server.json` → `<exe>/XZG_Data/server.json`
-//! → 内置默认（与参考项目同一个地址）。
+//! 令牌**只在内存**，不落盘；「记住密码」存 `<exe>/XZG_Data/.auth-remember`。
+//! 服务端地址：`<exe>/XZG_Data/server.json` → 内置默认（与参考项目同一个地址）。
+//! 所有配置只从 exe 同级的 `XZG_Data` 读取，不回退其它目录。
 //!
 //! 心跳：每 60 秒 `GET /api/v1/account`。只有服务器**明确**说令牌失效（401/403）才清
 //! 会话；网络错误不动，避免网络抖一下就把正在录单的用户踢回登录页。
@@ -534,24 +533,14 @@ fn remember_path() -> PathBuf {
 }
 
 fn resolve_server_url() -> String {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("ZWY_Data").join("server.json"));
-        }
-    }
-    candidates.push(data_dir().join("server.json"));
-    for path in candidates {
-        let Some(raw) = crate::app_data::read_text(&path) else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if let Some(url) = v.get("serverUrl").and_then(Value::as_str) {
-            let url = url.trim();
-            if !url.is_empty() {
-                return url.trim_end_matches('/').to_string();
+    let path = data_dir().join("server.json");
+    if let Some(raw) = crate::app_data::read_text(&path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(url) = v.get("serverUrl").and_then(Value::as_str) {
+                let url = url.trim();
+                if !url.is_empty() {
+                    return url.trim_end_matches('/').to_string();
+                }
             }
         }
     }

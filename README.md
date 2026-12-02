@@ -66,7 +66,7 @@ Windows 桌面工具：读取当前已登录微信 4.x 的本地数据库，按�
     里的对应勾选同步取消；
   - `改名`：编辑分组名称（名称不可与其他分组重复，主页下拉框同步更新）；
   - `删除`：删除分组本身（会二次确认），不影响当前会员选择和注单列表。
-- 分组保存在 `%LOCALAPPDATA%\WechatViewer\groups.txt`（只记录 username），
+- 分组保存在 `XZG_Data\groups.txt`（只记录 username），
   关闭软件或重新读取微信数据后仍然保留。
 
 ### 实时监控与导入注单
@@ -117,7 +117,7 @@ Windows 桌面工具：读取当前已登录微信 4.x 的本地数据库，按�
    `Name2Id` 映射；正文可能是 UTF-8、微信容器头 + 明文或 zstd 帧
    （用纯 Rust 的 `ruzstd` 解压）。
 7. **隐私**：退出时删除临时目录中的解密明文；密钥仅以 DPAPI（当前 Windows
-   用户）加密缓存在 `%LOCALAPPDATA%\WechatViewer\keys.dat`。
+   用户）加密缓存在 `XZG_Data\keys.dat`。
 
 ## 兼容性
 
@@ -143,7 +143,7 @@ cp target/release/wechat_viewer.exe 小掌柜.exe
 
 产物：`target\release\wechat_viewer.exe`（静态链接，只依赖 Windows 系统 DLL）。
 PaddleOCR 是可选功能：模型和 `onnxruntime.dll` 放在
-`%LOCALAPPDATA%\WechatViewer\paddleocr\`，缺失时自动回退 Windows OCR。
+`XZG_Data\paddleocr\`，缺失时自动回退 Windows OCR。
 模型目录、字典和微调流程见 [training/README.md](training/README.md)。
 
 「识别图片」默认先把截图上传到 `free-oxr.somark.cn`（SoMark OXR）识别，
@@ -173,8 +173,8 @@ PaddleOCR 是可选功能：模型和 `onnxruntime.dll` 放在
 .\小掌柜.exe --export-ocr-dict 字典.txt    # 按当前关键词导出小字典
 ```
 
-不启动界面，摘要写入 `%TEMP%\WechatViewer\selftest.txt` /
-`%TEMP%\WechatViewer\import_test.txt`（OCR 诊断写入同目录的 `ocr_*.txt`）。
+不启动界面，摘要写入 `XZG_Data\selftest.txt` /
+`XZG_Data\import_test.txt`（OCR 诊断写入同目录的 `ocr_*.txt`）。
 
 环境变量：
 
@@ -182,7 +182,6 @@ PaddleOCR 是可选功能：模型和 `onnxruntime.dll` 放在
 | --- | --- |
 | `WV_DEBUG=1` | 在标准错误打印各阶段耗时 |
 | `WV_NO_LIVE=1` | 跳过内存扫描，仅测试本地密钥缓存路径 |
-| `WECHAT_VIEWER_PADDLE_DIR` | 覆盖 PaddleOCR 模型目录（调试/便携使用） |
 
 ## 代码结构
 

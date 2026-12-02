@@ -153,7 +153,6 @@ pub fn parse(text: &str) -> Vec<MemberGroup> {
 mod tests {
     use super::{parse, serialize};
     use crate::model::{MemberGroup, MsgRow};
-    use std::collections::HashSet;
 
     fn row(chat: &str, sender: &str) -> MsgRow {
         MsgRow {
@@ -249,20 +248,4 @@ mod tests {
         assert!(!g.matches(&row("3@chatroom", "wxid_m")));
     }
 
-    #[test]
-    fn replace_selection_overwrites_and_dedupes() {
-        let mut g = MemberGroup::default();
-        let contacts: HashSet<String> = ["wxid_a".into()].into_iter().collect();
-        let members: HashSet<(String, String)> =
-            [("1@chatroom".into(), "wxid_b".into())].into_iter().collect();
-
-        g.replace_selection(&contacts, &members);
-        assert_eq!(g.counts(), (1, 1));
-
-        let other: HashSet<String> = ["wxid_c".into()].into_iter().collect();
-        g.replace_selection(&other, &HashSet::new());
-        assert_eq!(g.counts(), (1, 0));
-        assert!(g.contacts.contains("wxid_c"));
-        assert!(!g.contacts.contains("wxid_a"));
-    }
 }

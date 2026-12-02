@@ -141,11 +141,11 @@ https://paddleocr.bj.bcebos.com/PP-OCRv4/chinese/ch_PP-OCRv4_det_infer.tar
 模型目录约定：
 
 ```
-%LOCALAPPDATA%\WechatViewer\paddleocr\
+XZG_Data\paddleocr\
   det.onnx            官方 PP-OCRv4 det（不需要微调）
   rec.onnx            官方 rec，或用自己的字典微调的 rec
   ppocr_keys.txt      识别字典；缺失时程序按当前关键词自动生成（方案 B）
-  onnxruntime.dll     ONNX Runtime 1.19.x（也可以放在 exe 同目录）
+  onnxruntime.dll     ONNX Runtime 1.19.x（也可以放在 XZG_Data 根目录）
 ```
 
 程序启动识别时检测目录：模型齐全就用 PaddleOCR，缺模型/加载失败自动回退
@@ -179,7 +179,7 @@ Windows OCR。推理用 `ort`（`load-dynamic` 动态加载 `onnxruntime.dll`）
 小掌柜.exe --ocr-clipboard
 
 # 改了关键词后重新导出小字典（训练和推理要共用）
-小掌柜.exe --export-ocr-dict "%LOCALAPPDATA%\WechatViewer\paddleocr\ppocr_keys.txt"
+小掌柜.exe --export-ocr-dict "XZG_Data\paddleocr\ppocr_keys.txt"
 ```
 
 > 约束解码会**丢弃小字典之外的字**（例如昵称里的生僻字）。这是刻意的：

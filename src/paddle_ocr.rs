@@ -1,13 +1,12 @@
 //! PaddleOCR 离线识别：PP-OCRv4 检测 + 识别，ONNX Runtime 推理。
 //!
-//! 模型目录（默认 `<exe>/XZG_Data/paddleocr/`，也认 exe 同级的 `paddleocr/`
-//! 和旧版 `%LOCALAPPDATA%\WechatViewer\paddleocr\`）：
+//! 模型目录固定为 `<exe>/XZG_Data/paddleocr/`：
 //!
 //! ```text
 //! det.onnx            文本检测（官方 PP-OCRv4 det 即可）
 //! rec.onnx            文本识别（官方模型或用自己的字典微调）
 //! ppocr_keys.txt      识别字典，一字一行；缺省时按当前关键词自动生成
-//! onnxruntime.dll     ONNX Runtime（也可以放在 exe 同目录）
+//! onnxruntime.dll     ONNX Runtime（也可以放在 XZG_Data 根目录）
 //! ```
 //!
 //! 字典与模型必须匹配：
@@ -43,59 +42,24 @@ const REC_MAX_WIDTH: usize = 4000;
 /// 与 PaddleOCR 的 `drop_score` 一致：整行平均置信度低于它就不输出。
 const DROP_SCORE: f32 = 0.5;
 
-/// OCR 模型目录：优先 `<exe>/XZG_Data/paddleocr`，也认 exe 同级的
-/// `paddleocr` 目录和旧版 `%LOCALAPPDATA%\WechatViewer\paddleocr`。
+/// OCR 模型目录：固定 `<exe>/XZG_Data/paddleocr`。
 pub fn model_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("WECHAT_VIEWER_PADDLE_DIR") {
-        return PathBuf::from(dir);
-    }
-    let data = app_data_dir().join("paddleocr");
-    if has_models(&data) {
-        return data;
-    }
-    if let Some(exe) = exe_dir() {
-        let beside = exe.join("paddleocr");
-        if has_models(&beside) {
-            return beside;
-        }
-    }
-    // 从旧版本升级：模型还留在 LOCALAPPDATA 时继续可用。
-    let legacy = crate::app_data::legacy_dir().join("paddleocr");
-    if legacy != data && has_models(&legacy) {
-        return legacy;
-    }
-    data
-}
-
-fn has_models(dir: &Path) -> bool {
-    dir.join("det.onnx").is_file() || dir.join("rec.onnx").is_file()
+    app_data_dir().join("paddleocr")
 }
 
 fn app_data_dir() -> PathBuf {
     crate::app_data::dir().to_path_buf()
 }
 
-fn exe_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-}
-
 fn dict_path(dir: &Path) -> PathBuf {
     dir.join("ppocr_keys.txt")
 }
 
+/// 只在 `XZG_Data` 内找运行库：模型目录或数据根目录。
 fn find_dll(dir: &Path) -> Option<PathBuf> {
-    let mut candidates = vec![dir.join("onnxruntime.dll")];
-    if let Some(exe) = exe_dir() {
-        candidates.push(exe.join("onnxruntime.dll"));
-        candidates.push(exe.join("paddleocr").join("onnxruntime.dll"));
-    }
-    candidates.push(app_data_dir().join("onnxruntime.dll"));
-    let legacy = crate::app_data::legacy_dir();
-    candidates.push(legacy.join("onnxruntime.dll"));
-    candidates.push(legacy.join("paddleocr").join("onnxruntime.dll"));
-    candidates.into_iter().find(|p| p.is_file())
+    [dir.join("onnxruntime.dll"), app_data_dir().join("onnxruntime.dll")]
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 /// 模型是否齐备（会顺便补写缺失的字典文件）。
