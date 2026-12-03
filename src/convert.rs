@@ -2812,6 +2812,41 @@ fn find_paragraph_stake(lines: &[&str], settings: &KeywordSettings) -> Option<St
     found.or(fallback)
 }
 
+/// 特码号码行没写金额时，往下找本段里**最近一行**明确写的每注 / 每组金额。
+///
+/// 用户 2026-12-03 定：`特码号码行没有明确写金额，则沿用下面最近的金额`。
+/// 只认「同一行有号码、并且明确写了每注 / 每组金额」的行：
+/// - 单独的总额行（`共100`）不是每注金额，不借；
+/// - 行末裸数字猜出来的金额（Guessed）不算明确写了金额，不借。
+fn nearest_stake_below(lines: &[&str], settings: &KeywordSettings) -> Option<Stake> {
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            break;
+        }
+        let expanded = expand_ranges(line, settings);
+        let (without_region, _) = strip_regions(&expanded, settings);
+        if !has_content(&without_region) {
+            continue;
+        }
+        let hits = find_play_hits(&without_region, settings);
+        let (stakes, cleaned) = extract_stakes(&without_region, settings, &hits, false);
+        let picks = strip_all_play_keywords(&cleaned, settings);
+        let content = normalize_content(&apply_variants(&picks, settings));
+        if content.is_empty() {
+            continue;
+        }
+        if let Some(h) = stakes
+            .iter()
+            .rev()
+            .find(|h| matches!(h.stake.kind, StakeKind::PerBet | StakeKind::PerGroup))
+        {
+            return Some(h.stake);
+        }
+    }
+    None
+}
+
 /// 「生肖 / 尾数 + 行末裸数字」的写法（`鸡猪蛇鼠猴10`、`0尾1尾10`）：
 /// 前面没有任何其它裸数字，行末这个数字只能是金额。
 /// 有其它号码时（`9-19-42`）不适用，交给段落金额兜底。
@@ -3123,7 +3158,8 @@ pub(crate) fn convert_with_default_region(
     // 当前段落的玩法行是否写了「复式」（特碰/二中二不自动插拖）。
     let mut says_union = false;
     // 常规「缺少金额」存疑按段落判定：整段都是特码时不存疑。
-    // 特码行没写本行金额仍单独判存疑（见 special_needs_stake）。
+    // 特码行没写本行金额仍单独判存疑（见 special_needs_stake）；
+    // 但下面最近一行明确写了每注金额时按新规则沿用，不判存疑。
     let mut paragraph_all_special = true;
     let mut paragraph_doubtful = false;
     let mut paragraph_reasons: Vec<String> = Vec::new();
@@ -3605,10 +3641,25 @@ pub(crate) fn convert_with_default_region(
         } else {
             None
         };
-        let fallback_stake = if inherits_later_play {
-            header_stake.or(shared_stake).or(paragraph_stake)
+        // 特码号码行自己没写金额、也没有继承的金额（`A10` / 上一行）时，
+        // 优先沿用「下面最近一行」明确写的每注金额；
+        // 段落级金额（可能来自更后面的行）只作兜底。
+        let nearest_below_stake = if stake_hits.is_empty()
+            && matches!(play.1, PlayKind::Special)
+            && multi_stake.is_none()
+            && shared_stake.is_none()
+        {
+            nearest_stake_below(&prepared_refs[line_idx + 1..], settings)
         } else {
-            paragraph_stake.or(shared_stake)
+            None
+        };
+        let fallback_stake = if inherits_later_play {
+            header_stake
+                .or(nearest_below_stake)
+                .or(shared_stake)
+                .or(paragraph_stake)
+        } else {
+            nearest_below_stake.or(paragraph_stake).or(shared_stake)
         };
         if let Some(h) = stake_hits.last() {
             // 对子自己的金额只属于这一行，不借给同段其它行。
@@ -3955,9 +4006,10 @@ pub(crate) fn convert_with_default_region(
             paragraph_has_complete_line = true;
         }
 
-        // 特码号码行必须在同一行明确写金额：就算同段别处有金额可以沿用、
-        // 或行末裸数字被猜成金额，也算「没写清楚」，直接判存疑（不受
-        // 「整段都是特码」豁免影响）。斜杠对子（`10/20`）金额是确定的，例外。
+        // 特码号码行没有在同一行明确写金额时，默认判存疑（沿用别处金额、
+        // 或行末裸数字被猜成金额都算「没写清楚」）。两个例外：
+        // - 斜杠对子（`10/20`）金额是确定的；
+        // - 下面最近一行明确写了每注金额（用户 2026-12-03 定：沿用下方最近的金额）。
         let has_explicit_stake = stake_hits
             .iter()
             .any(|h| !matches!(h.stake.kind, StakeKind::Guessed));
@@ -3965,6 +4017,7 @@ pub(crate) fn convert_with_default_region(
             && multi_stake.is_none()
             && !has_explicit_stake
             && !slash_pair
+            && nearest_below_stake.is_none()
             // 生肖 + 裸金额已经由上面的专用规则提示人工确认，不再重复。
             && bare_zodiac_amount.is_none();
         if special_needs_stake {
@@ -5487,6 +5540,8 @@ fn is_recognized_char(c: char) -> bool {
     c.is_whitespace()
         || is_separator(c)
         || "()（）[]【】「」『』{}<>《》".contains(c)
+        // 手写注单里常见的备注分隔符（`50#`），程序本身按分隔符处理。
+        || matches!(c, '#' | '＃')
         // 多个玩法之间的连接词（三中三和三中二）
         || "和与兼反及或跟同".contains(c)
         || c.is_ascii_digit()
@@ -5507,12 +5562,17 @@ fn all_configured_keywords(settings: &KeywordSettings) -> Vec<&str> {
     kws
 }
 
-/// 内容里认不出的中文词（无用的词汇）。
+/// 内容里认不出的文字 / 符号（无用词汇）。
 ///
 /// 规则：
 /// - 「关键词」设置里任何一组的词都算认识；
-/// - 英文字母、特殊符号不算无用词；
-/// - 只有认不出的中文词才记下来。
+/// - 替换词里出现过的原词 / 目标词也算认识；
+/// - 属性词（大 / 小 / 红波…）、生肖、分隔符、括号、数字算认识；
+/// - 其余汉字、英文字母、emoji、特殊符号都记下来（`三⭐` 的「⭐」、
+///   `三中三 这样` 的「这样」），因为这些字会悄悄参与转换或被丢掉。
+///
+/// 用户 2026-12-03 定：凡是属性词 / 关键词 / 替换词都没配置的未知符号和
+/// 文字，一律存疑，避免 `三⭐` 被当成普通分隔符后按默认特码算出错误注单。
 fn useless_words(
     text: &str,
     settings: &KeywordSettings,
@@ -5538,7 +5598,7 @@ fn useless_words(
             return true;
         }
         let c = chars[idx];
-        if is_recognized_char(c) || !is_cjk(c) || c == '复' {
+        if is_recognized_char(c) || c == '复' {
             return true;
         }
         if kws
@@ -5610,13 +5670,9 @@ fn useless_words(
             i += 1;
             continue;
         }
-        if !is_cjk(c) {
-            // 英文字母、特殊符号：不算无用词。
-            i += 1;
-            continue;
-        }
-
-        // 认不出的中文词：一直收到下一个认识的词为止。
+        // 认不出的文字 / 符号：一直收到下一个认识的词为止。
+        // 英文字母、emoji、特殊符号同样收进来：它们既不是关键词也不是
+        // 替换词，会把 `三⭐` 这类写法悄悄拆成普通号码。
         let mut word = String::new();
         while i < chars.len() && !recognized_at(i) {
             word.push(chars[i]);
@@ -10827,8 +10883,13 @@ mod tests {
             out.reasons
         );
 
-        // 没有 O 的字母不影响既有规则。
-        assert!(!conv("三中三 1,2,3各10 ABC").doubtful);
+        // 没有 O 的字母不触发「字母 O」规则（未知字母本身按无用词汇存疑）。
+        let out = conv("三中三 1,2,3各10 ABC");
+        assert!(
+            !out.reasons.iter().any(|r| r.contains("字母 O")),
+            "{:?}",
+            out.reasons
+        );
     }
 
     #[test]
@@ -10923,9 +10984,36 @@ mod tests {
         assert!(conv("三中三 1,2,3各10 这样").doubtful);
         assert!(conv("特码 1,2,3各10 325号").doubtful);
         assert!(conv("三中三 1,2,3各10 复试").doubtful);
-        // 英文字母、特殊符号不算无用词
-        assert!(!conv("三中三 1,2,3各10 ABC").doubtful);
-        assert!(!conv("三中三 1,2,3各10 ###").doubtful);
+        // 英文字母、emoji、特殊符号没有配置成关键词 / 替换词时同样存疑：
+        // 它们会被悄悄丢掉，可能改变号码 / 金额的含义（用户 2026-12-03 定）。
+        assert!(conv("三中三 1,2,3各10 ABC").doubtful);
+        assert!(conv("三中三 1,2,3各10 ⭐").doubtful);
+        // `#` / `＃` 是程序内置的备注分隔符（`50#`），不算未知符号。
+        assert!(!conv("三中三 1,2,3各10 #").doubtful);
+        // 配置里的「A」（多行金额前缀）算认识，只有后面的 BC 是未知字母。
+        assert!(
+            conv("三中三 1,2,3各10 ABC")
+                .reasons
+                .iter()
+                .any(|r| r.contains("无用词汇「BC」")),
+            "{:?}",
+            conv("三中三 1,2,3各10 ABC").reasons
+        );
+
+        // `三⭐` 是「三星」的 OCR / 手写误识：⭐ 不是关键词也不是替换词，
+        // 必须存疑，不能按默认特码算成「33,34,38 各数 2」。
+        let rules = vec![("×".to_string(), "拖".to_string())];
+        let out = convert_with_replacements(
+            "门  三⭐33×34×38 =   6",
+            &KeywordSettings::default(),
+            &rules,
+        );
+        assert!(out.doubtful, "{:?}", out.reasons);
+        assert!(
+            out.reasons.iter().any(|r| r.contains("⭐")),
+            "{:?}",
+            out.reasons
+        );
         // 关键词设置里配置过的词不算无用词
         assert!(conv("三中三 1,2,3各10 备注").doubtful);
         let mut s = KeywordSettings::default();
@@ -12361,6 +12449,26 @@ mod regression_cases {
     }
 
     #[test]
+    fn special_number_line_inherits_nearest_amount_below() {
+        // 第一行没写金额，应沿用下面最近一行的金额（10），而不是最后一行（20）。
+        let out = conv(
+            ".1.13.25.37.49.36.48.7\n.11.35.47.17.43.各10米\n12.24.23.19.各5米\n19.31.43.各20米",
+        );
+        assert_eq!(
+            lines(&out),
+            vec![
+                "澳 特码 01,13,25,37,49,36,48,07 各数 10",
+                "澳 特码 11,35,47,17,43 各数 10",
+                "澳 特码 12,24,23,19 各数 5",
+                "澳 特码 19,31,43 各数 20",
+            ],
+            "reasons={:?}",
+            out.reasons
+        );
+        assert!(!out.doubtful, "{:?}", out.reasons);
+    }
+
+    #[test]
     fn play_header_with_number_lines() {
         let out = conv("特碰\n40-45\n04-45各5#澳计10");
         assert_eq!(
@@ -13512,8 +13620,14 @@ mod regression_cases {
                 out.reasons
             );
         }
-        // 没有金额后多余数字，不触发。
-        assert!(!conv("34✘36✘31✘47✘42✘39三中三一组1").doubtful);
+        // 没有金额后多余数字，不触发「行末数字」存疑。
+        // （`✘` 不是配置里的分隔符，会单独按未知符号存疑，不影响这条规则。）
+        let out = conv("34✘36✘31✘47✘42✘39三中三一组1");
+        assert!(
+            !out.reasons.iter().any(|r| r.contains("行末数字")),
+            "{:?}",
+            out.reasons
+        );
         // 金额写在号码前面（各包1000 蛇猪鸡）：后面的数字是号码，不触发。
         assert!(!conv("特码 各包1000 蛇猪鸡").doubtful);
         // 数字紧贴「尾」是号码写法，不是裸数字（可能有别的分隔符存疑，

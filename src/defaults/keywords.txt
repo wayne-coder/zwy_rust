@@ -32,6 +32,7 @@ kw	specialNumber	特
 kw	flatNumber	平码
 kw	flatSpecial	平特
 kw	flatSpecial	一肖
+kw	flatSpecial	平肖
 kw	lianXiao2	二冲
 kw	lianXiao2	二肖
 kw	lianXiao2	二连肖
@@ -132,6 +133,8 @@ kw	totalStake	Z
 kw	totalStake	=
 kw	perGroupTotalStake	各包
 kw	perGroupTotalStake	包
+kw	perGroupTotalStake	各肖
+kw	perGroupTotalStake	每肖
 kw	stakeSuffix	元
 kw	stakeSuffix	块
 kw	stakeSuffix	米

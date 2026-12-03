@@ -134,6 +134,7 @@ kw	totalStake	=
 kw	perGroupTotalStake	各包
 kw	perGroupTotalStake	包
 kw	perGroupTotalStake	各肖
+kw	perGroupTotalStake	每肖
 kw	stakeSuffix	元
 kw	stakeSuffix	块
 kw	stakeSuffix	米
