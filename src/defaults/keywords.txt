@@ -140,8 +140,6 @@ kw	stakeSuffix	块
 kw	stakeSuffix	米
 kw	stakeSuffix	%
 kw	stakeSuffix	斤
-kw	multiLineStakePrefix	A
-kw	multiLineStakePrefix	a
 kw	hongKong	港
 kw	hongKong	香
 kw	hongKong	香港

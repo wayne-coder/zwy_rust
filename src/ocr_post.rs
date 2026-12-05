@@ -64,7 +64,6 @@ const STAKE_FIELDS: &[Field] = &[
     Field::StakeSuffix,
     Field::TotalStake,
     Field::PerGroupTotalStake,
-    Field::MultiLineStakePrefix,
 ];
 
 /// 与 `settle::attr_numbers` 对应的属性词：波色、五行、大小单双、合数、生肖分类。

@@ -39,7 +39,6 @@ pub enum Field {
     TotalStake,
     PerGroupTotalStake,
     StakeSuffix,
-    MultiLineStakePrefix,
     HongKong,
     Macau,
     OldMacau,
@@ -80,7 +79,6 @@ pub const ALL_FIELDS: &[Field] = &[
     Field::TotalStake,
     Field::PerGroupTotalStake,
     Field::StakeSuffix,
-    Field::MultiLineStakePrefix,
     Field::HongKong,
     Field::Macau,
     Field::OldMacau,
@@ -123,7 +121,6 @@ impl Field {
             Field::TotalStake => "totalStake",
             Field::PerGroupTotalStake => "perGroupTotalStake",
             Field::StakeSuffix => "stakeSuffix",
-            Field::MultiLineStakePrefix => "multiLineStakePrefix",
             Field::HongKong => "hongKong",
             Field::Macau => "macau",
             Field::OldMacau => "oldMacau",
@@ -218,7 +215,6 @@ pub fn groups() -> &'static [GroupMeta] {
         g!(Stake, TotalStake, "总投注金额关键词", "设置表示总投注金额的关键词（如：合计20→总金额20，自动除以注数）", "例如：合计"),
         g!(Stake, PerGroupTotalStake, "每组总投注金额关键词", "设置表示每个生肖/尾数/号码组各自总投注额的关键词（如：蛇猪鸡各包1000→每个生肖各1000、共3000，按各组的号码数摊成每号金额）", "例如：各包"),
         g!(Stake, StakeSuffix, "投注金额后缀词", "设置表示投注金额的后缀关键词（如：5元、10块）", "例如：元"),
-        g!(Stake, MultiLineStakePrefix, "多行投注金额前缀词", "多行输入时共用金额的前缀（如：A10表示所有行各10）", "例如：A"),
         g!(Region, HongKong, "香港关键词", "识别香港开奖的关键词", "例如：香港"),
         g!(Region, Macau, "澳门关键词", "识别澳门开奖的关键词", "例如：澳门"),
         g!(Region, OldMacau, "老澳门关键词", "识别老澳门开奖的关键词（与澳门是独立盘口）", "例如：老澳门"),
@@ -276,7 +272,6 @@ impl KeywordSettings {
         put(Field::TotalStake, &["总共", "合计", "共", "总", "总金额", "z", "Z"]);
         put(Field::PerGroupTotalStake, &["各包", "包"]);
         put(Field::StakeSuffix, &["元", "块", "只"]);
-        put(Field::MultiLineStakePrefix, &["A", "a"]);
         put(Field::HongKong, &["港", "香", "香港", "昋"]);
         put(Field::Macau, &["澳", "门", "澳门", "奥", "新"]);
         put(Field::OldMacau, &["老澳门", "老澳", "老门", "老"]);

@@ -594,22 +594,35 @@ fn decode_message(
     let mut revoke_msgid: Option<i64> = None;
 
     if kind == "链接" && !text.is_empty() {
-        // 链接与「引用」都走 appmsg（type 49）。引用消息的 <type>57</type>
-        // 和被引用的原文都在 <refermsg> 里；普通链接才取 <url>。
+        // 链接 / 引用 / 转发聊天记录都走 appmsg（type 49）。
+        // - 引用：<type>57</type> + <refermsg>，进「引用列表」；
+        // - 转发聊天记录：<type>19</type>，正文在 <des>（多行「昵称: 内容」）；
+        // - 普通链接：取 <url>，正文取 <title>。
         let unescaped = text.replace("&lt;", "<").replace("&gt;", ">");
         let xml = if text.contains("<refermsg") {
             text.as_str()
         } else {
             unescaped.as_str()
         };
-        if extract_tag(xml, "type").as_deref() == Some("57") || xml.contains("<refermsg") {
+        let appmsg_type = extract_tag(xml, "type");
+        if appmsg_type.as_deref() == Some("57") || xml.contains("<refermsg") {
             kind = "引用".to_string();
             quote = parse_quote(xml);
+            if let Some(title) = extract_title(xml) {
+                text = title;
+            }
+        } else if appmsg_type.as_deref() == Some("19") {
+            // 转发聊天记录：显示成「转发」，正文用 <des>（聊天记录内容），
+            // 不能像链接那样只显示标题「群聊的聊天记录」。
+            kind = "转发".to_string();
+            text = extract_tag(xml, "des")
+                .or_else(|| extract_title(xml))
+                .unwrap_or_else(|| "[聊天记录]".to_string());
         } else {
             link_url = extract_tag(xml, "url").or_else(|| extract_tag(xml, "link"));
-        }
-        if let Some(title) = extract_title(xml) {
-            text = title;
+            if let Some(title) = extract_title(xml) {
+                text = title;
+            }
         }
     }
 
@@ -900,6 +913,20 @@ mod tests {
         assert_eq!(kind, "链接");
         assert_eq!(text, "下注说明");
         assert_eq!(url.as_deref(), Some("https://example.com/bet"));
+        assert!(quote.is_none());
+    }
+
+    #[test]
+    fn forwarded_chat_record_uses_des_as_content() {
+        // 转发聊天记录：appmsg type 19，正文在 <des>，不是标题。
+        let xml = "wxid_sender:\n<msg><appmsg><title>群聊的聊天记录</title>\
+                   <des>张三: 三中三 01,02,03 各10\n李四: 特码 07 各5</des>\
+                   <type>19</type></appmsg></msg>";
+        let (kind, text, url, quote, _) = decode_message(49, xml.as_bytes(), &[]);
+        assert_eq!(kind, "转发");
+        assert!(text.contains("三中三 01,02,03 各10"), "{text:?}");
+        assert!(text.contains("特码 07 各5"), "{text:?}");
+        assert!(url.is_none());
         assert!(quote.is_none());
     }
 

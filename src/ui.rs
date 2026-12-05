@@ -317,6 +317,8 @@ struct XmDeduct {
     /// 展开了全部明细的减额记录，下标是 `store.log` 的
     log_expanded: HashSet<usize>,
     log_hint: Option<String>,
+    /// 「清空减额记录」的二次确认
+    log_confirm_clear: bool,
 }
 
 /// 「风险」页面的五个页签。
@@ -1454,6 +1456,10 @@ impl ViewerApp {
             if filter.is_ignored(&r.content) {
                 continue;
             }
+            // 表情 / 语音消息只有占位文字，没有可投注内容：导入时直接丢弃。
+            if is_media_placeholder(&r.content) {
+                continue;
+            }
             // 普通链接同样不进注单列表；引用列表只展示「引用」类型。
             if r.kind == "链接" {
                 continue;
@@ -1751,6 +1757,36 @@ impl ViewerApp {
         }
         if let Some(row) = self.selected_order_row.clone() {
             self.submit_order_edit(&row);
+        }
+    }
+
+    /// 撤销 / 恢复原文编辑：复用 egui 文本框自带的撤销栈（与 Ctrl+Z 同源），
+    /// 一起恢复文本和光标位置，然后像手改一样安排一次自动提交。
+    fn edit_history_step(&mut self, ctx: &egui::Context, edit_id: egui::Id, redo: bool) {
+        let Some(mut state) = egui::text_edit::TextEditState::load(ctx, edit_id) else {
+            return;
+        };
+        let Some(cursor) = state.cursor.char_range() else {
+            return;
+        };
+        let current = (cursor, self.edit_text.clone());
+        let mut undoer = state.undoer();
+        let restored = if redo {
+            undoer.redo(&current).cloned()
+        } else {
+            undoer.undo(&current).cloned()
+        };
+        let Some((range, text)) = restored else {
+            return;
+        };
+        self.edit_text = text;
+        state.cursor.set_char_range(Some(range));
+        state.set_undoer(undoer);
+        state.store(ctx, edit_id);
+        if let Some(key) = self.selected_order_key.clone() {
+            self.edit_autosubmit =
+                Some((Instant::now() + Duration::from_millis(500), key));
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 
@@ -7058,11 +7094,18 @@ impl ViewerApp {
                     let body_h = ui.available_height();
                     // 明细列始终占满「原文」右侧的整块宽度：存疑原因改成明细上方
                     // 的横幅（见下），不再挤占表格的宽度。
-                    // 原文列要放得下「识别图片 / 删除 / 取消存疑 / 提交」整排按钮，
+                    // 原文列要放得下「识别图片 / 取消存疑 / 提交 / 撤销 / 恢复」整排按钮，
                     // 太窄时 right_to_left 会往左溢出、盖住左边的注单消息面板；
                     // 宁可牺牲一点明细宽度（最小窗口已在 main.rs 相应调大）。
                     let left_w = 260.0;
                     let mid_w = (total_w - left_w - 3.0).max(160.0);
+                    // 原文编辑框的固定 id：右键菜单 / 选区恢复 / 撤销恢复都依赖它。
+                    let edit_id = egui::Id::unique((
+                        "order_source_edit",
+                        row.sort,
+                        row.chat.as_str(),
+                        row.sender.as_str(),
+                    ));
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.allocate_ui_with_layout(
@@ -7111,14 +7154,29 @@ impl ViewerApp {
                                     self.save_order_time();
                                 }
                                 ui.horizontal(|ui| {
+                                    // 撤销 / 恢复做成图标按钮并固定在左侧，
+                                    // 不随右侧按钮显隐而左右移动。
+                                    if history_icon_button(ui, false, Vec2::splat(20.0))
+                                        .on_hover_text("撤销原文修改")
+                                        .clicked()
+                                    {
+                                        self.edit_history_step(ui.ctx(), edit_id, false);
+                                    }
+                                    ui.add_space(2.0);
+                                    if history_icon_button(ui, true, Vec2::splat(20.0))
+                                        .on_hover_text("恢复被撤销的原文修改")
+                                        .clicked()
+                                    {
+                                        self.edit_history_step(ui.ctx(), edit_id, true);
+                                    }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.add_space(3.0);
-                                        // 「识别图片」在删除按钮右边：识别剪贴板截图，
-                                        // 把文字填进下面的原文编辑框。
+                                        // 「识别图片」：识别剪贴板截图，把文字填进
+                                        // 下面的原文编辑框。
                                         if self.ocr_rx.is_some() {
                                             styled_button_enabled(
                                                 ui,
-                                                RichText::new("识别中…").size(10.5).color(MUTED),
+                                                RichText::new("识别中…").size(10.0).color(MUTED),
                                                 false,
                                                 BLUE_BG,
                                                 BLUE_HOVER,
@@ -7126,18 +7184,18 @@ impl ViewerApp {
                                                 Stroke::new(1.0, BLUE_FG),
                                                 Stroke::new(1.0, BLUE_FG),
                                                 CornerRadius::same(5),
-                                                Vec2::new(56.0, 22.0),
+                                                Vec2::new(50.0, 20.0),
                                             );
                                         } else if styled_button(
                                             ui,
-                                            RichText::new("识别图片").size(10.5).color(BLUE_FG),
+                                            RichText::new("识别图片").size(10.0).color(BLUE_FG),
                                             BLUE_BG,
                                             BLUE_HOVER,
                                             Color32::from_rgb(0xC6, 0xDB, 0xF5),
                                             Stroke::new(1.0, BLUE_FG),
                                             Stroke::new(1.0, BLUE_FG),
                                             CornerRadius::same(5),
-                                            Vec2::new(56.0, 22.0),
+                                            Vec2::new(50.0, 20.0),
                                         )
                                         .on_hover_text("识别剪贴板里的截图，把文字填入原文")
                                         .clicked()
@@ -7153,28 +7211,11 @@ impl ViewerApp {
                                             });
                                         }
                                         ui.add_space(4.0);
-                                        if styled_button(
-                                            ui,
-                                            RichText::new("删除").size(10.5).color(RED),
-                                            RED_BG,
-                                            RED_HOVER,
-                                            Color32::from_rgb(0xFF, 0xD5, 0xCF),
-                                            Stroke::new(1.0, RED),
-                                            Stroke::new(1.0, RED),
-                                            CornerRadius::same(5),
-                                            Vec2::new(40.0, 22.0),
-                                        )
-                                        .on_hover_text("从当前注单列表删除（重新导入会恢复）")
-                                        .clicked()
-                                        {
-                                            self.delete_order(&row);
-                                        }
-                                        ui.add_space(4.0);
                                         if status == OrderStatus::Doubtful {
                                             if styled_button(
                                                 ui,
                                                 RichText::new("取消存疑")
-                                                    .size(10.5)
+                                                    .size(10.0)
                                                     .color(BLUE_FG),
                                                 BLUE_BG,
                                                 BLUE_HOVER,
@@ -7182,7 +7223,7 @@ impl ViewerApp {
                                                 Stroke::new(1.0, BLUE_FG),
                                                 Stroke::new(1.0, BLUE_FG),
                                                 CornerRadius::same(5),
-                                                Vec2::new(56.0, 22.0),
+                                                Vec2::new(50.0, 20.0),
                                             )
                                             .on_hover_text("标记为已核对，不再显示存疑")
                                             .clicked()
@@ -7194,11 +7235,11 @@ impl ViewerApp {
                                         if primary_button(
                                             ui,
                                             RichText::new("提交")
-                                                .size(10.5)
+                                                .size(10.0)
                                                 .color(Color32::WHITE),
                                             true,
                                             CornerRadius::same(5),
-                                            Vec2::new(40.0, 22.0),
+                                            Vec2::new(34.0, 20.0),
                                         )
                                         .on_hover_text("保存修改后的原文并转换注单")
                                         .clicked()
@@ -7231,13 +7272,6 @@ impl ViewerApp {
                                             .auto_shrink([false, false])
                                             .id_salt("detail_edit_scroll")
                                             .show(ui, |ui| {
-                                                // 固定 id，右键菜单和选区恢复都依赖它。
-                                                let edit_id = egui::Id::unique((
-                                                    "order_source_edit",
-                                                    row.sort,
-                                                    row.chat.as_str(),
-                                                    row.sender.as_str(),
-                                                ));
                                                 // egui 的 TextEdit 会把右键按下当成普通点击，
                                                 // 把已有选区折叠成一个光标。这里在右键按下前
                                                 // 记住选区，画完立即恢复，保证菜单里的复制 /
@@ -12169,6 +12203,12 @@ fn edit_key(r: &MsgRow) -> EditKey {
     (r.sort, r.chat.clone(), r.sender.clone(), r.local_id)
 }
 
+/// 表情 / 语音消息在正文里只有占位文字（`[表情]` / `[语音]`），没有可投注的
+/// 内容，导入时直接丢弃，不进注单列表。
+fn is_media_placeholder(content: &str) -> bool {
+    matches!(content.trim(), "[表情]" | "[语音]")
+}
+
 /// 读取旧的本地编辑 / 时间 / 取消存疑记录时，先按带 local_id 的精确 key，
 /// 再退回旧版（local_id = 0）的 key。旧文件无法区分同一秒的多条消息，
 /// 但至少不会让新保存的记录失效。
@@ -12410,13 +12450,23 @@ mod tests {
     use super::{
         check_draw_row, clear_orders, detail_content_lines, display_member_key,
         find_quote_in_rows, find_quoted_image_index, find_revoke_target, group_filters,
-        member_identity, odds_identity_for_member, parse_draw_paste, prev_draw_box,
-        quote_match_score, resolved_member_label, revoke_actor, revoke_candidates,
-        revoke_key_of, revoked_candidates, source_from_groups, MemberKey,
+        is_media_placeholder, member_identity, odds_identity_for_member, parse_draw_paste,
+        prev_draw_box, quote_match_score, resolved_member_label, revoke_actor,
+        revoke_candidates, revoke_key_of, revoked_candidates, source_from_groups, MemberKey,
     };
     use crate::model::{MemberGroup, MsgRow, QuoteRef};
     use eframe::egui;
     use std::collections::{HashMap, HashSet};
+
+    /// 表情 / 语音占位消息导入时过滤掉；普通文字（哪怕带表情字样）不受影响。
+    #[test]
+    fn media_placeholder_messages_are_filtered_on_import() {
+        assert!(is_media_placeholder("[表情]"));
+        assert!(is_media_placeholder(" [语音] "));
+        assert!(!is_media_placeholder("[图片]"));
+        assert!(!is_media_placeholder("二中二 5.38 各10[表情]"));
+        assert!(!is_media_placeholder(""));
+    }
 
     /// 复制赔率弹窗 / 编辑对象里的会员名：解析不出来时不能露出原始 wxid。
     #[test]
@@ -13532,6 +13582,62 @@ fn styled_button_enabled(
         )
     })
     .inner
+}
+
+/// 撤销 / 恢复的图标按钮：直接画箭头，不依赖字体里是否带 ↶ / ↷ 字形。
+fn history_icon_button(ui: &mut egui::Ui, redo: bool, size: Vec2) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let pressed = response.is_pointer_button_down_on();
+        let hovered = response.hovered();
+        let fill = if pressed {
+            BTN_ACTIVE_BG
+        } else if hovered {
+            BTN_HOVER_BG
+        } else {
+            Color32::TRANSPARENT
+        };
+        let edge = if hovered {
+            Stroke::new(1.0, BTN_HOVER_BORDER)
+        } else {
+            Stroke::NONE
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(5),
+            fill,
+            edge,
+            egui::StrokeKind::Inside,
+        );
+        let stroke = Stroke::new(1.4, if hovered { TEXT } else { SUB });
+        // 顶部半圆：从右侧绕过上方到左侧，箭头落在左下方（恢复镜像到右下方）。
+        let c = rect.center();
+        let radius = (size.y * 0.22).max(3.5);
+        let steps = 18;
+        let mut points = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let t = 0.2 + (-std::f32::consts::PI - 0.4) * (i as f32 / steps as f32);
+            points.push(egui::pos2(
+                c.x + radius * t.cos(),
+                c.y + radius * t.sin(),
+            ));
+        }
+        if redo {
+            for p in &mut points {
+                p.x = 2.0 * c.x - p.x;
+            }
+        }
+        let tip = *points.last().unwrap();
+        let prev = points[points.len() - 2];
+        let dir = (tip - prev).normalized();
+        let perp = egui::vec2(-dir.y, dir.x);
+        let head = (size.y * 0.2).max(3.0);
+        painter.add(egui::Shape::line(points, stroke));
+        painter.line_segment([tip, tip - dir * head + perp * head * 0.8], stroke);
+        painter.line_segment([tip, tip - dir * head - perp * head * 0.8], stroke);
+    }
+    response
 }
 
 fn ghost_button_sized(

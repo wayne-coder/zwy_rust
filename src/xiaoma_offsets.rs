@@ -98,6 +98,15 @@ impl Store {
         self.save();
     }
 
+    /// 清空减额记录：只删除历史，**不撤销**已经生效的减额表。
+    pub fn clear_log(&mut self) {
+        if self.log.is_empty() {
+            return;
+        }
+        self.log.clear();
+        self.save();
+    }
+
     /// 撤回第 `index` 笔：把它的增量取反写回减额表。已撤回的不动。
     pub fn undo(&mut self, index: usize) {
         let Some(entry) = self.log.get(index) else {

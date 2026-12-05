@@ -1053,6 +1053,7 @@ const LINE_PREVIEW_MAX: usize = 3;
 pub fn log_body(xm: &mut XmDeduct, ui: &mut egui::Ui) {
     let len = xm.store.log.len();
     let undoable: Vec<usize> = (0..len).filter(|&i| !xm.store.log[i].undone).collect();
+    let mut cleared = false;
 
     ui.horizontal(|ui| {
         if xm_btn(ui, "全选可撤回", !undoable.is_empty()) {
@@ -1071,10 +1072,38 @@ pub fn log_body(xm: &mut XmDeduct, ui: &mut egui::Ui) {
             xm.log_checked.clear();
             xm.log_hint = Some(format!("已撤回 {picked} 笔"));
         }
+        // 清空记录：二次确认，避免误删历史。
+        if xm.log_confirm_clear {
+            if xm_btn(ui, "确认清空记录", len > 0) {
+                let n = xm.store.log.len();
+                xm.store.clear_log();
+                xm.log_checked.clear();
+                xm.log_expanded.clear();
+                xm.log_confirm_clear = false;
+                xm.log_hint = Some(format!("已清空 {n} 笔记录"));
+                cleared = true;
+            }
+            if xm_btn(ui, "取消", true) {
+                xm.log_confirm_clear = false;
+            }
+        } else if xm_btn(ui, "清空记录", len > 0) {
+            xm.log_confirm_clear = true;
+            xm.log_hint = None;
+        }
         if let Some(hint) = &xm.log_hint {
             ui.label(RichText::new(hint).size(11.5).color(MUTED));
         }
     });
+    if cleared {
+        return;
+    }
+    if xm.log_confirm_clear {
+        ui.label(
+            RichText::new("清空只删除记录，不会撤销已生效的减额；清空后无法再撤回。")
+                .size(11.5)
+                .color(MUTED),
+        );
+    }
     ui.label(
         RichText::new(format!("共 {len} 笔，其中可撤回 {} 笔", undoable.len()))
             .size(12.0)
@@ -1324,5 +1353,39 @@ mod tests {
         harness.get_by_label("全选可撤回").click();
         harness.run();
         assert_eq!(harness.state().log_checked.len(), 1, "全选可撤回 没有生效");
+    }
+
+    #[test]
+    fn log_window_clear_needs_confirmation() {
+        let mut harness = Harness::builder().with_accessibility_check(false).build_ui_state(
+            |ui, xm: &mut XmDeduct| {
+                super::super::install_fonts(ui.ctx());
+                if xm.log_open {
+                    let close = super::super::xm_modal(
+                        ui.ctx(),
+                        "xm_log",
+                        "减额记录",
+                        "test",
+                        680.0,
+                        None,
+                        0.9,
+                        |ui| log_body(xm, ui),
+                    );
+                    if close {
+                        xm.log_open = false;
+                    }
+                }
+            },
+            log_state(),
+        );
+        harness.run();
+        harness.get_by_label("清空记录").click();
+        harness.run();
+        assert!(harness.state().log_confirm_clear, "清空记录 没有进入确认");
+        // 确认前记录还在。
+        assert_eq!(harness.state().store.log.len(), 1);
+        harness.get_by_label("取消").click();
+        harness.run();
+        assert!(!harness.state().log_confirm_clear, "取消 没有退出确认");
     }
 }
