@@ -1,2 +1,1 @@
-wxv-revoked	1
-revoked	1796474859000	57217918789@chatroom	wxid_ok7edndqi8g622	20:47	王者荣耀	文字	5.38.19.48.29.10.26.45.6.14复试三中三各10二中二各40
+wxv-revoked	2

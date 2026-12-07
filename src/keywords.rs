@@ -47,6 +47,8 @@ pub enum Field {
     Multiplication,
     Range,
     Intersection,
+    /// 行尾忽略词：出现在某一行末尾时直接忽略，优先级最高。
+    LineTailIgnore,
 }
 
 pub const ALL_FIELDS: &[Field] = &[
@@ -87,6 +89,7 @@ pub const ALL_FIELDS: &[Field] = &[
     Field::Multiplication,
     Field::Range,
     Field::Intersection,
+    Field::LineTailIgnore,
 ];
 
 impl Field {
@@ -129,6 +132,7 @@ impl Field {
             Field::Multiplication => "multiplication",
             Field::Range => "range",
             Field::Intersection => "intersection",
+            Field::LineTailIgnore => "lineTailIgnore",
         }
     }
 
@@ -223,6 +227,7 @@ pub fn groups() -> &'static [GroupMeta] {
         g!(Region, Multiplication, "乘法分隔符", "拖/碰玩法分隔词（如\"12拖13 14\"表示12与13、14组合）", "例如：拖"),
         g!(Region, Range, "号码区间关键词", "设置表示号码区间的关键词（如\"1至25\"展开为1~25每个号码；\"1头至4头\"\"1尾至9尾\"同样展开）", "例如：至"),
         g!(Region, Intersection, "交集关键词", "设置两边号码取交集的关键词（如\"虎牛狗v双\"→取虎、牛、狗覆盖号码中同时是双数的号）", "例如：v"),
+        g!(Region, LineTailIgnore, "行尾忽略词", "某一行的末尾出现这些词时直接忽略（优先级最高：先于替换词和玩法识别，只删行尾那一段）", "例如：谢谢"),
     ]
 }
 
@@ -280,6 +285,8 @@ impl KeywordSettings {
         put(Field::Multiplication, &["拖", "碰", "t", "T"]);
         put(Field::Range, &["至", "到"]);
         put(Field::Intersection, &["v", "V"]);
+        // 行尾忽略词默认没有：需要用户自己配置，避免误删正常内容。
+        put(Field::LineTailIgnore, &[]);
 
         let mut zodiac_variants = BTreeMap::new();
         zodiac_variants.insert("免".to_string(), "兔".to_string());
@@ -516,6 +523,24 @@ mod tests {
             s.owner_elsewhere("三中三", "二中二关键词"),
             Some("三中三关键词")
         );
+    }
+
+    #[test]
+    fn roundtrip_keeps_line_tail_ignore_words() {
+        let mut s = KeywordSettings::default();
+        s.set(
+            Field::LineTailIgnore,
+            vec!["谢谢".to_string(), "老板".to_string()],
+        );
+        let loaded = parse(&serialize(&s));
+        assert_eq!(
+            loaded.get(Field::LineTailIgnore),
+            &["谢谢".to_string(), "老板".to_string()]
+        );
+        // 没配过的机器默认是空组，不会误删行尾内容。
+        assert!(KeywordSettings::builtin()
+            .get(Field::LineTailIgnore)
+            .is_empty());
     }
 
     #[test]

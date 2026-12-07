@@ -221,9 +221,6 @@ fn rewrite_trailing_number_as_stake(
     settings: &KeywordSettings,
 ) -> Option<(String, String)> {
     let runs = number_runs(line);
-    if runs.len() < 2 {
-        return None;
-    }
     let &(start, end, _, _) = runs.last()?;
     let after = &line[end..];
     if !after
@@ -232,8 +229,41 @@ fn rewrite_trailing_number_as_stake(
     {
         return None;
     }
-    // 带小数点的数字（`20.60`）可能本来就是号码/金额对子，保持原样。
-    if line[start..end].contains(['.', '．']) {
+    let kw = settings
+        .get(Field::StakePrefix)
+        .iter()
+        .find(|kw| !kw.is_empty())
+        .map(String::as_str)
+        .unwrap_or("各");
+    let last = line[start..end].trim();
+    if last.contains(['.', '．']) {
+        // `19.20`：整行只有一个「点号对子」，整段又都没有金额词，按「前一个号码 +
+        // 行末金额」理解。点号两边都在 1–49 时它也可能是两个号码，属于猜测，
+        // 上层本来就会给这一段加存疑提示。多段点号（`19.20.21.22`）不猜。
+        if runs.len() != 1 {
+            return None;
+        }
+        let (left, right) = last.split_once(['.', '．'])?;
+        if right.contains(['.', '．']) {
+            return None;
+        }
+        let left = left.trim();
+        let right = right.trim();
+        let pick: u32 = left.parse().ok()?;
+        let amount: f64 = right.parse().ok()?;
+        if !(1..=49).contains(&pick) || amount <= 0.0 {
+            return None;
+        }
+        let mut out = String::with_capacity(line.len() + kw.len() + 1);
+        out.push_str(&line[..start]);
+        out.push_str(left);
+        out.push(' ');
+        out.push_str(kw);
+        out.push_str(right);
+        out.push_str(&line[end..]);
+        return Some((out, right.to_string()));
+    }
+    if runs.len() < 2 {
         return None;
     }
     let before = &line[..start];
@@ -256,12 +286,6 @@ fn rewrite_trailing_number_as_stake(
         }
     }
     let num = line[start..end].trim().to_string();
-    let kw = settings
-        .get(Field::StakePrefix)
-        .iter()
-        .find(|kw| !kw.is_empty())
-        .map(String::as_str)
-        .unwrap_or("各");
     let mut out = String::with_capacity(line.len() + kw.len());
     out.push_str(&line[..start]);
     out.push_str(kw);
@@ -2642,6 +2666,21 @@ fn content_is_plain_numbers(content: &str, settings: &KeywordSettings) -> bool {
     any
 }
 
+/// 内容只有生肖 / 属性词，没有任何号码。
+fn content_is_zodiac_only(content: &str) -> bool {
+    let toks: Vec<&str> = content
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    !toks.is_empty()
+        && toks.iter().all(|t| {
+            let mut chars = t.chars();
+            let single = chars.next().filter(|_| chars.next().is_none());
+            single.is_some_and(is_zodiac) || is_attr_token(t)
+        })
+}
+
 /// 一段里「多个裸表达式 + 末尾的玩法/金额声明」发散展开。
 ///
 /// 例：
@@ -3084,12 +3123,36 @@ fn expand_trailing_complete_multi_play(
     out
 }
 
+/// 去掉一行末尾的「行尾忽略词」（可连续去掉多个）。优先级最高：
+/// 在替换词、金额归一、玩法识别之前就处理，剩下的内容再走正常流程。
+fn strip_line_tail_words(line: &str, settings: &KeywordSettings) -> String {
+    let mut text = line.trim_end().to_string();
+    loop {
+        let Some(word) = settings
+            .get(Field::LineTailIgnore)
+            .iter()
+            .filter(|w| !w.is_empty() && text.ends_with(w.as_str()))
+            // 同时命中时取最长的词，避免短词把长词截成半截。
+            .max_by_key(|w| w.chars().count())
+        else {
+            break;
+        };
+        let cut = text.len() - word.len();
+        text.truncate(cut);
+        text = text.trim_end().to_string();
+    }
+    text
+}
+
 fn prepare_lines(
     raw: &str,
     settings: &KeywordSettings,
     replacements: &[crate::replacements::Rule],
 ) -> (Vec<String>, Vec<String>, Vec<f64>) {
-    let lines: Vec<&str> = raw.split('\n').collect();
+    let lines: Vec<String> = raw
+        .split('\n')
+        .map(|line| strip_line_tail_words(line, settings))
+        .collect();
     let mut out: Vec<String> = Vec::new();
     let mut doubts: Vec<String> = Vec::new();
     // 行内附带写的汇总金额（`各210，共420` 里的 420），供事后对账。
@@ -3914,6 +3977,9 @@ pub(crate) fn convert_with_default_region(
     // 本段最近一行明确写的玩法（名称、类型、是否复式）。上一行若被改判成默认
     // 特码，下一行要先恢复它，避免影响后面真正的生肖 / 尾数续行。
     let mut paragraph_last_play: Option<(String, PlayKind, bool)> = None;
+    // 最近一次写玩法的行是否同时写了生肖 / 号码（不是纯玩法头）。
+    // 纯玩法头后面的生肖行继续沿用该玩法；已经单独成注的行后面的生肖行不再沿用。
+    let mut paragraph_last_play_with_picks = false;
 
     // 一行出现三个以上「拖」时，先按用户口径把这行的「拖」全换成「.」：
     // 三个以上的对乘符号多半是敲错了，不再自动按拖注展开，交人工复核。
@@ -3984,6 +4050,8 @@ pub(crate) fn convert_with_default_region(
         ));
     }
     let mut paragraph_start = true;
+    // 本段（空行分隔）里有没有任何一行写了玩法：用来判断「碰」是不是「特碰」的简写。
+    let mut paragraph_any_play = false;
     let mut paragraph_stake: Option<Stake> = None;
     // 本段有没有显式每注金额（决定号码行行末数字能否当本行金额，见
     // trailing_amount_completes_inherited_combo）。
@@ -4033,6 +4101,7 @@ pub(crate) fn convert_with_default_region(
             paragraph_play_header = None;
             paragraph_amount_lines_inherit_play = false;
             paragraph_last_play = None;
+            paragraph_last_play_with_picks = false;
             paragraph_start = true;
             paragraph_stake = None;
             paragraph_has_stake = false;
@@ -4070,6 +4139,9 @@ pub(crate) fn convert_with_default_region(
                 .take_while(|l| !l.trim().is_empty())
                 .copied()
                 .collect();
+            paragraph_any_play = para
+                .iter()
+                .any(|l| !find_play_hits(l, settings).is_empty());
             // 段内有两行以上「只写号码+金额、没写玩法」，且段首或段尾写了玩法：
             // 玩法是给整段的，这些行都应继承它，而不是按默认特码处理。
             let amount_only_lines = para
@@ -4134,6 +4206,15 @@ pub(crate) fn convert_with_default_region(
             ));
         }
 
+        // 整段没写玩法、数字之间又有「碰」（`05碰38`）：按分隔符是两注，
+        // 按「特碰」是一注，口径完全不同，交人工确认。
+        if !paragraph_any_play && peng_between_numbers(&without_region) {
+            out.doubtful = true;
+            out.reasons.push(format!(
+                "第 {line_no} 行：数字之间出现「碰」但整段没有写玩法，无法确定是「特碰」还是普通分隔符；当前按分隔符处理，请确认是否应为「特碰」。"
+            ));
+        }
+
         // 纯地区头行（「香港」「澳门」）只切换地区，不产出注单。
         if !has_content(&without_region) {
             continue;
@@ -4144,6 +4225,7 @@ pub(crate) fn convert_with_default_region(
             play = (h.name.to_string(), h.kind);
             says_union = without_region.contains("复式");
             paragraph_last_play = Some((h.name.to_string(), h.kind, says_union));
+            paragraph_last_play_with_picks = line_has_picks(&without_region, settings);
         } else if let Some((name, kind, union)) = &paragraph_last_play {
             // 上一行可能被改判成默认特码（见下方「连肖后纯数字行」规则）；
             // 先恢复本段最近写的玩法，后面真正的生肖 / 尾数行仍能正常继承。
@@ -4407,6 +4489,31 @@ pub(crate) fn convert_with_default_region(
             out.doubtful = true;
             out.reasons.push(format!(
                 "第 {line_no} 行：这行只写了号码和金额、没写玩法；前面写的是「{lian_name}」（生肖玩法），纯数字无法确定是否继续连肖，当前按默认特码处理，请确认。"
+            ));
+        }
+
+        // 上一行已经把生肖写在玩法同一行（`平特虎100`）并且单独成注，本行只写
+        // 「生肖 + 金额」（`虎各200`）：是继续上面的平特，还是默认特码，两种读法
+        // 的金额口径完全不同（每组 vs 每个号码）。按默认特码处理并交人工确认，
+        // 与「虎各200 / 平特虎100」的写法保持一致，不再静默沿用。
+        if type_hits.is_empty()
+            && paragraph_plays.is_empty()
+            && paragraph_multi_play_inherit.is_none()
+            && paragraph_last_play_with_picks
+            && paragraph_last_play
+                .as_ref()
+                .is_some_and(|(_, kind, _)| matches!(kind, PlayKind::FlatSpecial))
+            && content_is_zodiac_only(&content_text)
+        {
+            let last_name = paragraph_last_play
+                .as_ref()
+                .map(|(name, _, _)| name.clone())
+                .unwrap_or_default();
+            play = ("特码".to_string(), PlayKind::Special);
+            says_union = false;
+            out.doubtful = true;
+            out.reasons.push(format!(
+                "第 {line_no} 行：这行只写了生肖和金额、没写玩法；上一行「{last_name}」已经把生肖写在玩法同一行里，无法确定本行是继续「{last_name}」还是默认特码，当前按默认特码处理，请确认。"
             ));
         }
 
@@ -6269,6 +6376,10 @@ const MULTI_ATTR_WORDS: &[&str] = &[
     "家禽", "野兽", "合大", "合小", "合单", "合双", "大单", "小单", "大双", "小双", "红波", "蓝波",
     "绿波", "红单", "蓝单", "绿单", "红双", "蓝双", "绿双", "红大", "蓝大", "绿大", "红小", "蓝小",
     "绿小",
+    // 生肖分组类属性词（「前肖 / 天肖 / 琴棋书画 / 春夏秋冬」等），
+    // 号码表在 settle::ATTR_ZODIAC_WORDS，按生肖换算。
+    "前肖", "后肖", "吉美", "凶丑", "阴性", "阳性", "单笔", "双笔", "天肖", "地肖", "白边", "黑中",
+    "女肖", "男肖", "红肖", "蓝肖", "绿肖", "琴", "棋", "书", "画", "春", "夏", "秋", "冬",
 ];
 const SINGLE_ATTR_CHARS: &[char] = &['大', '小', '单', '双', '金', '木', '水', '火', '土'];
 
@@ -6355,6 +6466,14 @@ fn useless_words(
     };
 
     while i < chars.len() {
+        // 多字属性词优先于更短的关键词（`单笔` 不能被关键词「单」抢先吃掉）。
+        if let Some(w) = MULTI_ATTR_WORDS
+            .iter()
+            .find(|w| starts_with_chars(&chars[i..], w))
+        {
+            i += w.chars().count();
+            continue;
+        }
         // 设置里的关键词一律认识（可能包含英文/符号，如 A、v、=）。
         if let Some(k) = kws
             .iter()
@@ -7214,6 +7333,23 @@ fn lone_peng_ambiguous(line: &str, settings: &KeywordSettings) -> bool {
         }
     }
     false
+}
+
+/// 行里的「碰」两边紧挨着的都是数字（`05碰38`）：没写玩法时，
+/// 它既可能是分隔符，也可能是「特碰」的简写。
+fn peng_between_numbers(line: &str) -> bool {
+    let Some(pos) = line.find('碰') else {
+        return false;
+    };
+    let left = line[..pos]
+        .chars()
+        .rev()
+        .find(|c| !c.is_whitespace() && !is_separator(*c));
+    let right = line[pos + '碰'.len_utf8()..]
+        .chars()
+        .find(|c| !c.is_whitespace() && !is_separator(*c));
+    matches!(left, Some(c) if c.is_ascii_digit())
+        && matches!(right, Some(c) if c.is_ascii_digit())
 }
 
 fn trim_pick_edges(s: &str) -> &str {
@@ -9281,42 +9417,12 @@ fn normalize_word_token(t: &str) -> Option<String> {
 }
 
 fn is_attr_token(t: &str) -> bool {
-    matches!(
-        t,
-        "大" | "小"
-            | "单"
-            | "双"
-            | "金"
-            | "木"
-            | "水"
-            | "火"
-            | "土"
-            | "家禽"
-            | "野兽"
-            | "合大"
-            | "合小"
-            | "合单"
-            | "合双"
-            | "大单"
-            | "小单"
-            | "大双"
-            | "小双"
-            | "红波"
-            | "蓝波"
-            | "绿波"
-            | "红单"
-            | "蓝单"
-            | "绿单"
-            | "红双"
-            | "蓝双"
-            | "绿双"
-            | "红大"
-            | "蓝大"
-            | "绿大"
-            | "红小"
-            | "蓝小"
-            | "绿小"
-    )
+    let mut chars = t.chars();
+    let single = chars.next().filter(|_| chars.next().is_none());
+    match single {
+        Some(c) => SINGLE_ATTR_CHARS.contains(&c) || MULTI_ATTR_WORDS.contains(&t),
+        None => MULTI_ATTR_WORDS.contains(&t),
+    }
 }
 
 fn cn_digit(c: char) -> Option<u8> {
@@ -9351,7 +9457,10 @@ fn is_special_attr(content: &str) -> bool {
         "大", "小", "单", "双", "合大", "合小", "合单", "合双", "家禽", "野兽",
     ];
     let toks: Vec<&str> = content.split(',').filter(|s| !s.is_empty()).collect();
-    if toks.len() == 1 && ATTR.contains(&toks[0]) {
+    // 生肖分组类属性词（`前肖`、`天肖`、`琴`…）和「家禽 / 野兽」同一口径。
+    if toks.len() == 1
+        && (ATTR.contains(&toks[0]) || crate::settle::is_attr_zodiac_word(toks[0]))
+    {
         return true;
     }
     if toks.len() == 6 {
@@ -11881,6 +11990,24 @@ mod tests {
     }
 
     #[test]
+    fn line_tail_ignore_word_is_stripped_first() {
+        let mut settings = KeywordSettings::default();
+        settings.set(
+            Field::LineTailIgnore,
+            vec!["谢谢".to_string(), "老板".to_string()],
+        );
+        // 行尾无论挂了几个忽略词都先删掉，后面的玩法 / 号码 / 金额照常识别。
+        let out = convert_with_replacements("三中三 1,2,3 各10 谢谢老板", &settings, &[]);
+        assert_eq!(out.bets.len(), 1, "{:?}", out.reasons);
+        assert_eq!(out.total_stake, 10.0, "{:?}", out.reasons);
+        assert!(!out.doubtful, "{:?}", out.reasons);
+        assert!(!out.bets[0].line.contains("谢谢"), "{}", out.bets[0].line);
+        // 行中间的同样文字不受影响，只删行尾。
+        let out = convert_with_replacements("三中三 1,2,3 各10谢谢 各5", &settings, &[]);
+        assert!(out.bets.iter().all(|b| !b.line.ends_with("谢谢")));
+    }
+
+    #[test]
     fn exact_combo_picks_with_trailing_amount_is_not_doubtful() {
         assert!(!conv("1.2.3三中三10").doubtful);
         assert!(!conv("1,2二中二10").doubtful);
@@ -13412,6 +13539,30 @@ mod tests {
     }
 
     #[test]
+    fn zodiac_group_attr_words_are_recognized() {
+        // 内容保留属性词本身，号码 / 注数按生肖展开（前肖 6 个生肖 = 24 个号）。
+        let b = one("特码 前肖各10");
+        assert_eq!(b.content, "前肖");
+        assert_eq!(b.bets, 24.0);
+        // 琴：蛇兔鸡 = 12 个号。
+        let b = one("特码 琴各10");
+        assert_eq!(b.content, "琴");
+        assert_eq!(b.bets, 12.0);
+        // 单个属性词 + 总额，按「属性词总额」处理，和「家禽共1000」一致。
+        let b = one("特码 天肖共1000");
+        assert_eq!(b.content, "天肖");
+        assert_eq!(b.stake, "共1000");
+        assert!(b.attr_total);
+        // 组合玩法里也按生肖展开成号码。
+        let b = one("三中二 春、夏 各10");
+        assert!(b.content.split(',').count() > 6, "{}", b.content);
+        // 带「笔」的属性词不能被关键词「单」拆开，也不报无用词汇。
+        let out = conv("特码 单笔各包1000");
+        assert!(!out.doubtful, "{:?}", out.reasons);
+        assert_eq!(out.bets[0].content, "单笔");
+    }
+
+    #[test]
     fn zodiac_chars_are_split() {
         let b = one("特码 龙虎狗 各10");
         assert_eq!(b.content, "龙,虎,狗");
@@ -13705,6 +13856,64 @@ mod regression_cases {
 
     fn lines(out: &ConvertOutput) -> Vec<&str> {
         out.bets.iter().map(|b| b.line.as_str()).collect()
+    }
+
+    /// 整段都没写金额词时，只有一组「号码.号码」的行按「号码 + 行末金额」理解：
+    /// `19.20` → `19 各20`；多段点号或行里写了金额时仍按多个号码处理。
+    #[test]
+    fn single_dotted_pair_without_stake_word_uses_tail_as_amount() {
+        let out = conv("19.20");
+        assert_eq!(lines(&out), vec!["澳 特码 19 各数 20"]);
+        assert_eq!(out.total_stake, 20.0);
+        // 整段没有金额词，属于猜测，仍要提示确认。
+        assert!(out.doubtful);
+
+        // 多段点号：仍然都是号码，不能把最后一个吃掉当金额。
+        let out = conv("19.20.21.22");
+        assert_eq!(lines(&out), vec!["澳 特码 19,20,21,22"]);
+        assert_eq!(out.total_stake, 0.0);
+
+        // 行里已经写了金额：点号就是号码分隔符。
+        let out = conv("19.20 各20");
+        assert_eq!(lines(&out), vec!["澳 特码 19,20 各数 20"]);
+        assert!(!out.doubtful);
+    }
+
+    #[test]
+    fn zodiac_amount_after_complete_flat_special_does_not_inherit() {
+        // 上一行「平特虎100」已经把生肖写在玩法同一行：下面的「虎各200」不再
+        // 静默沿用平特，按默认特码处理（和「虎各200 / 平特虎100」一样存疑）。
+        let out = conv("平特虎100\n虎各200");
+        assert!(out.doubtful, "{:?}", out.reasons);
+        assert_eq!(
+            lines(&out),
+            vec!["澳 平特 虎 各组 100", "澳 特码 虎 各数 200"],
+            "{:?}",
+            out.reasons
+        );
+
+        // 纯玩法头（只写「平特」一行）后面的生肖行照常沿用平特。
+        let out = conv("平特\n虎各200");
+        assert!(!out.doubtful, "{:?}", out.reasons);
+        assert_eq!(lines(&out), vec!["澳 平特 虎 各组 200"]);
+    }
+
+    #[test]
+    fn peng_between_numbers_without_play_is_doubtful() {
+        // 没写玩法：`碰` 既可能是「特碰」（一注），也可能只是分隔符（两注）。
+        let out = conv("05碰38 各10");
+        assert!(out.doubtful);
+        assert!(
+            out.reasons.iter().any(|r| r.contains("特碰")),
+            "{:?}",
+            out.reasons
+        );
+        // 同一段里写了玩法就不提示。
+        let out = conv("特码 05碰38 各10");
+        assert!(!out.doubtful, "{:?}", out.reasons);
+        // 组合玩法里的「碰」是拖注分隔符，意图明确。
+        let out = conv("二中二 05碰38 各10");
+        assert!(!out.doubtful, "{:?}", out.reasons);
     }
 
     #[test]

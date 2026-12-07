@@ -283,6 +283,66 @@ fn static_attr(kw: &str) -> Option<&'static [u32]> {
     })
 }
 
+/// 生肖分组类属性词 → 覆盖的生肖（`前肖`、`天肖`、`琴棋书画`、`春夏秋冬`…）。
+///
+/// 号码不写死，按生肖换算：本年生肖多一个号码，和「家禽 / 野兽」同一口径。
+const ATTR_ZODIAC_WORDS: &[(&str, &[&str])] = &[
+    ("前肖", &["鼠", "牛", "虎", "兔", "龙", "蛇"]),
+    ("后肖", &["马", "羊", "猴", "鸡", "狗", "猪"]),
+    ("吉美", &["兔", "龙", "蛇", "马", "羊", "鸡"]),
+    ("凶丑", &["鼠", "牛", "虎", "猴", "狗", "猪"]),
+    ("阴性", &["鼠", "龙", "蛇", "马", "狗", "猪"]),
+    ("阳性", &["牛", "虎", "兔", "羊", "猴", "鸡"]),
+    ("单笔", &["鼠", "龙", "马", "蛇", "鸡", "猪"]),
+    ("双笔", &["虎", "猴", "狗", "兔", "羊", "牛"]),
+    ("天肖", &["兔", "马", "猴", "猪", "牛", "龙"]),
+    ("地肖", &["蛇", "羊", "鸡", "狗", "鼠", "虎"]),
+    ("白边", &["鼠", "牛", "虎", "鸡", "狗", "猪"]),
+    ("黑中", &["兔", "龙", "蛇", "马", "羊", "猴"]),
+    ("女肖", &["兔", "蛇", "羊", "鸡", "猪"]),
+    ("男肖", &["鼠", "牛", "虎", "龙", "马", "猴", "狗"]),
+    ("琴", &["蛇", "兔", "鸡"]),
+    ("棋", &["牛", "鼠", "狗"]),
+    ("书", &["龙", "虎", "马"]),
+    ("画", &["猪", "猴", "羊"]),
+    ("春", &["龙", "兔", "虎"]),
+    ("夏", &["蛇", "羊", "马"]),
+    ("秋", &["狗", "鸡", "猴"]),
+    ("冬", &["牛", "鼠", "猪"]),
+    ("红肖", &["兔", "鼠", "鸡", "马"]),
+    ("蓝肖", &["蛇", "虎", "猪", "猴"]),
+    ("绿肖", &["龙", "牛", "狗", "羊"]),
+];
+
+/// 内置的生肖分组类属性词（服务器没下发 `attrMap` 时用）。
+pub(crate) fn is_attr_zodiac_word(kw: &str) -> bool {
+    ATTR_ZODIAC_WORDS.iter().any(|(w, _)| *w == kw)
+}
+
+/// 生肖对应号码里最小的一个（`鼠` → 07 这种提示用）。
+pub(crate) fn zodiac_first_number(zodiac: &str) -> Option<u32> {
+    zodiac_numbers(zodiac)?.into_iter().min()
+}
+
+/// 生肖分组类属性词覆盖的生肖列表（速查面板的悬停提示用）。
+pub(crate) fn attr_zodiac_list(kw: &str) -> Option<&'static [&'static str]> {
+    ATTR_ZODIAC_WORDS
+        .iter()
+        .find(|(w, _)| *w == kw)
+        .map(|(_, zs)| *zs)
+}
+
+fn attr_zodiac_numbers(kw: &str) -> Option<Vec<u32>> {
+    let (_, zodiacs) = ATTR_ZODIAC_WORDS.iter().find(|(w, _)| *w == kw)?;
+    let mut nums: Vec<u32> = Vec::new();
+    for z in zodiacs.iter() {
+        nums.extend(zodiac_numbers(z)?);
+    }
+    nums.sort_unstable();
+    nums.dedup();
+    Some(nums)
+}
+
 pub(crate) fn attr_numbers(kw: &str) -> Option<Vec<u32>> {
     if let Some(v) = attr_override(kw) {
         return Some(v);
@@ -308,6 +368,9 @@ pub(crate) fn attr_numbers(kw: &str) -> Option<Vec<u32>> {
             );
         }
         _ => {}
+    }
+    if let Some(v) = attr_zodiac_numbers(kw) {
+        return Some(v);
     }
     static_attr(kw).map(|v| v.to_vec())
 }
@@ -1038,6 +1101,30 @@ fn zhongyi_odds(n: usize, odds: &OddsSet) -> f64 {
 mod tests {
     use super::*;
     use crate::convert::BetItem;
+
+    /// 新增的生肖分组类属性词按生肖换算号码，前后肖互补、合计 49 个号。
+    #[test]
+    fn zodiac_group_attr_words_expand_to_numbers() {
+        let qian = attr_numbers("前肖").unwrap();
+        let hou = attr_numbers("后肖").unwrap();
+        assert_eq!(qian.len(), 24);
+        assert_eq!(hou.len(), 25);
+        assert_eq!(qian.len() + hou.len(), 49);
+        assert!(qian.contains(&2)); // 蛇
+        assert!(!qian.contains(&1)); // 马属于后肖
+
+        // 琴 / 棋 / 画 各 3 个生肖；书含马（5 个号），多一个。
+        for w in ["琴", "棋", "画"] {
+            assert_eq!(attr_numbers(w).unwrap().len(), 12, "{w}");
+        }
+        assert_eq!(attr_numbers("书").unwrap().len(), 13);
+        // 红肖含马（5 个号），蓝肖 / 绿肖不含。
+        assert_eq!(attr_numbers("红肖").unwrap().len(), 17);
+        assert_eq!(attr_numbers("蓝肖").unwrap().len(), 16);
+        assert_eq!(attr_numbers("绿肖").unwrap().len(), 16);
+        assert_eq!(attr_numbers("女肖").unwrap().len(), 20);
+        assert_eq!(attr_numbers("男肖").unwrap().len(), 29);
+    }
 
     fn bet(play: &str, content: &str, amount: f64, bets: f64) -> BetItem {
         BetItem {

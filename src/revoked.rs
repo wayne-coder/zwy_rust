@@ -7,9 +7,12 @@
 //! 文本格式（制表符分隔，一行一条；内容里的特殊字符已转义）：
 //!
 //! ```text
-//! wxv-revoked	1
-//! revoked	<sort>	<chat>	<sender>	<time>	<nick>	<kind>	<content>
+//! wxv-revoked	2
+//! revoked	<sort>	<chat>	<sender>	<time>	<nick>	<kind>	<content>	<local_id>
 //! ```
+//!
+//! 旧文件是 `wxv-revoked\t1`、没有最后一列 `local_id`；读到 1 版时按 0 处理
+//! （还原时回不到「未撤回」，需要重新导入）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,6 +32,8 @@ pub struct RevokedRow {
     pub kind: String,
     /// 被撤回消息的原文
     pub content: String,
+    /// 原消息在库里的 local_id（1 版文件没有这一列，读到 0）。
+    pub local_id: i64,
 }
 
 impl RevokedRow {
@@ -37,7 +42,9 @@ impl RevokedRow {
     }
 }
 
-const MAGIC: &str = "wxv-revoked\t1";
+const MAGIC: &str = "wxv-revoked\t2";
+/// 1 版文件：没有 `local_id` 列。
+const MAGIC_V1: &str = "wxv-revoked\t1";
 
 fn store_path() -> PathBuf {
     crate::app_data::path("revoked.txt")
@@ -64,24 +71,30 @@ pub fn serialize(rows: &HashMap<RevokeKey, RevokedRow>) -> String {
         out.push_str("revoked\t");
         out.push_str(&r.sort.to_string());
         out.push('\t');
-        for field in [&r.chat, &r.sender, &r.time, &r.nick, &r.kind, &r.content] {
+        for field in [
+            &r.chat,
+            &r.sender,
+            &r.time,
+            &r.nick,
+            &r.kind,
+            &r.content,
+        ] {
             out.push_str(&crate::edits::escape(field));
             out.push('\t');
         }
-        // 最后一个字段后不补制表符，避免行尾多一列。
-        out.pop();
+        out.push_str(&r.local_id.to_string());
         out.push('\n');
     }
     out
 }
 
 pub fn parse(text: &str) -> HashMap<RevokeKey, RevokedRow> {
-    if !text.starts_with(MAGIC) {
+    if !text.starts_with(MAGIC) && !text.starts_with(MAGIC_V1) {
         return HashMap::new();
     }
     let mut out = HashMap::new();
     for line in text.lines().skip(1) {
-        let mut parts = line.splitn(8, '\t');
+        let mut parts = line.splitn(9, '\t');
         if parts.next() != Some("revoked") {
             continue;
         }
@@ -106,6 +119,8 @@ pub fn parse(text: &str) -> HashMap<RevokeKey, RevokedRow> {
             nick: crate::edits::unescape(nick),
             kind: crate::edits::unescape(kind),
             content: crate::edits::unescape(content),
+            // 1 版文件没有这一列。
+            local_id: parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
         };
         out.insert(row.key(), row);
     }
@@ -129,9 +144,22 @@ mod tests {
                 nick: "张三".to_string(),
                 kind: "文字".to_string(),
                 content: "三中三 01,02,03 各10\n二中二 04,05 各5".to_string(),
+                local_id: 42,
             },
         );
         assert_eq!(parse(&serialize(&map)), map);
+    }
+
+    /// 1 版文件（没有 local_id 列）仍然能读，local_id 按 0 处理。
+    #[test]
+    fn parse_accepts_v1_without_local_id() {
+        let text = "wxv-revoked\t1\nrevoked\t123\t1@chatroom\twxid_a\t21:03\t张三\t文字\t三中三 各10\n";
+        let rows = parse(text);
+        let row = rows
+            .get(&(123, "1@chatroom".to_string(), "wxid_a".to_string()))
+            .expect("1 版记录应该能读出来");
+        assert_eq!(row.content, "三中三 各10");
+        assert_eq!(row.local_id, 0);
     }
 
     #[test]

@@ -11,3 +11,15 @@ member	57217918789@chatroom	wxid_yjafozcg674422
 member	57217918789@chatroom	wxid_zy5wllf2eefq12
 member	57792228852@chatroom	wxid_zy5wllf2eefq12
 upline-member	57792228852@chatroom	wxid_zy5wllf2eefq12
+group	程程
+member	27407625771@chatroom	wxid_kju50zctokyu22
+member	51694557109@chatroom	wxid_bt9ibzgbcou922
+member	51786068407@chatroom	wxid_pmisphldssdu12
+member	52038265649@chatroom	wxid_vsp5eclrcauq12
+member	52347355394@chatroom	wxid_qdba1zakwr0g21
+member	52692955369@chatroom	wxid_h52dey2npxs722
+member	52735467142@chatroom	wxid_9yak8cad5g0q12
+member	53450137029@chatroom	wxid_uvmxlkizyy3e12
+member	53560955458@chatroom	wxid_e1mcg0epji5d12
+member	58558707014@chatroom	wxid_1sq9d2zqy0gt12
+upline-member	53450137029@chatroom	wxid_uvmxlkizyy3e12

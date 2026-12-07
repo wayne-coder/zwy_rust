@@ -504,11 +504,28 @@ pub struct FieldRow {
     pub equal: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BatchMark {
+    /// 不做第二轮（总输赢一致）或这一侧本来就没有这一批。
+    #[default]
+    None,
+    /// 第二轮按金额配对成功。
+    Match,
+    /// 第二轮没找到相同金额。
+    Miss,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct BatchRow {
     pub no: usize,
     pub local: String,
     pub remote: String,
+    /// 本机 / 对方的「金额」原值，第二轮按它配对。
+    pub local_stake: Option<f64>,
+    pub remote_stake: Option<f64>,
+    /// 第二轮配对结果（决定表格里这一格是绿色还是红色）。
+    pub local_mark: BatchMark,
+    pub remote_mark: BatchMark,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -713,12 +730,52 @@ fn compare_bettor(l: &Bettor, r: &Bettor) -> (Status, Vec<FieldRow>, Vec<BatchRo
                 no: lb.map(|b| b.no).or_else(|| rb.map(|b| b.no)).unwrap_or(i + 1),
                 local: batch_text(lb),
                 remote: batch_text(rb),
+                local_stake: lb.map(|b| b.stake),
+                remote_stake: rb.map(|b| b.stake),
+                local_mark: BatchMark::None,
+                remote_mark: BatchMark::None,
             });
         }
+    }
+    // 第一轮按序号对完后总输赢仍不一致：再做第二轮，以本机为准逐批去找
+    // 「对方」金额相同的批，用来判断差异是不是只是批次顺序不同。
+    if money(l.total_net) != money(r.total_net) {
+        mark_same_amounts(&mut batches);
     }
     let same = rows.iter().all(|r| r.equal) && batches.is_empty();
     rows.shrink_to_fit();
     (if same { Status::Same } else { Status::Diff }, rows, batches)
+}
+
+/// 第二轮配对：以本机为准，按顺序逐个在对方的差异批里找出金额相同的
+/// （金额相同即算配上，对方每一批最多被认领一次），配上的一对变绿，
+/// 本机没配上的变红；最后剩下的对方批也是红色。
+fn mark_same_amounts(rows: &mut [BatchRow]) {
+    let mut used = vec![false; rows.len()];
+    for i in 0..rows.len() {
+        let Some(stake) = rows[i].local_stake else {
+            continue;
+        };
+        let hit = (0..rows.len()).find(|&j| {
+            !used[j]
+                && rows[j]
+                    .remote_stake
+                    .is_some_and(|s| money(s) == money(stake))
+        });
+        match hit {
+            Some(j) => {
+                used[j] = true;
+                rows[i].local_mark = BatchMark::Match;
+                rows[j].remote_mark = BatchMark::Match;
+            }
+            None => rows[i].local_mark = BatchMark::Miss,
+        }
+    }
+    for (j, row) in rows.iter_mut().enumerate() {
+        if row.remote_stake.is_some() && !used[j] && row.remote_mark == BatchMark::None {
+            row.remote_mark = BatchMark::Miss;
+        }
+    }
 }
 
 fn draws_equal(a: &[Draw], b: &[Draw]) -> bool {
@@ -820,6 +877,122 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("#总码|CAWN5-ZWAHG"), "{text}");
+    }
+
+    #[test]
+    fn second_round_matches_same_amount_across_rows() {
+        let local = Bettor::new(
+            "张三",
+            vec![
+                Batch {
+                    no: 1,
+                    stake: 100.0,
+                    hk: 0.0,
+                    old: 0.0,
+                    win: 0.0,
+                },
+                Batch {
+                    no: 2,
+                    stake: 50.0,
+                    hk: 0.0,
+                    old: 0.0,
+                    win: 20.0,
+                },
+            ],
+        );
+        let remote = Bettor::new(
+            "张三",
+            vec![
+                Batch {
+                    no: 1,
+                    stake: 50.0,
+                    hk: 0.0,
+                    old: 0.0,
+                    win: 20.0,
+                },
+                Batch {
+                    no: 2,
+                    stake: 100.0,
+                    hk: 0.0,
+                    old: 0.0,
+                    win: 0.0,
+                },
+                Batch {
+                    no: 3,
+                    stake: 30.0,
+                    hk: 0.0,
+                    old: 0.0,
+                    win: 0.0,
+                },
+            ],
+        );
+        // 总输赢 130 / 160 不一致，触发第二轮按金额配对。
+        let d = diff(
+            &Model::new("2026-11-22".into(), vec![], vec![local]),
+            &Model::new("2026-11-22".into(), vec![], vec![remote]),
+        );
+        let batches = &d.bettors[0].batches;
+        assert_eq!(batches.len(), 3);
+        // 本机 100 配上对方第 2 批，本机 50 配上对方第 1 批。
+        assert_eq!(batches[0].local_mark, BatchMark::Match);
+        assert_eq!(batches[0].remote_mark, BatchMark::Match);
+        assert_eq!(batches[1].local_mark, BatchMark::Match);
+        assert_eq!(batches[1].remote_mark, BatchMark::Match);
+        // 对方多出来的第 3 批没配上，红色。
+        assert_eq!(batches[2].local_mark, BatchMark::None);
+        assert_eq!(batches[2].remote_mark, BatchMark::Miss);
+    }
+
+    #[test]
+    fn second_round_is_skipped_when_total_net_matches() {
+        let local = Bettor::new(
+            "张三",
+            vec![
+                Batch {
+                    no: 1,
+                    stake: 100.0,
+                    hk: 0.0,
+                    old: 0.0,
+                    win: 0.0,
+                },
+                Batch {
+                    no: 2,
+                    stake: 50.0,
+                    hk: 0.0,
+                    old: 0.0,
+                    win: 20.0,
+                },
+            ],
+        );
+        let remote = Bettor::new(
+            "张三",
+            vec![
+                Batch {
+                    no: 1,
+                    stake: 50.0,
+                    hk: 0.0,
+                    old: 0.0,
+                    win: 20.0,
+                },
+                Batch {
+                    no: 2,
+                    stake: 100.0,
+                    hk: 0.0,
+                    old: 0.0,
+                    win: 0.0,
+                },
+            ],
+        );
+        // 只是顺序不同，五个总额一致：不做第二轮，表格保持原色。
+        let d = diff(
+            &Model::new("2026-11-22".into(), vec![], vec![local]),
+            &Model::new("2026-11-22".into(), vec![], vec![remote]),
+        );
+        let batches = &d.bettors[0].batches;
+        assert!(!batches.is_empty());
+        assert!(batches
+            .iter()
+            .all(|r| r.local_mark == BatchMark::None && r.remote_mark == BatchMark::None));
     }
 
     #[test]

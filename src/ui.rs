@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use chrono::{Local, NaiveTime, TimeZone, Timelike};
 use jiff::civil::Date as JDate;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke,
-    Vec2,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText,
+    Sense, Stroke, Vec2,
 };
 
 use crate::bill_image;
@@ -278,15 +278,17 @@ enum Page {
     Risk,
 }
 
-/// 「注单消息」面板的三个页签。
+/// 「注单消息」面板的四个页签。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OrderTab {
-    /// 正常注单（已撤回的不在这里）。
+    /// 正常注单（已撤回 / 已删除的不在这里）。
     Active,
     /// 引用类型消息。
     References,
     /// 已撤回的原消息（本地持久化记录）。
     Revoked,
+    /// 手动删除的注单（本地持久化记录），可右键还原。
+    Deleted,
 }
 
 /// 小码的减额相关状态：减额表（`store`）与查重 / 减额 / 减额记录三个弹窗。
@@ -300,6 +302,8 @@ struct XmDeduct {
     dup_groups: [Vec<crate::xiaoma_dup::DupGroup>; 3],
     /// (地区, 组下标) 是否展开
     dup_expanded: HashSet<(usize, usize)>,
+    /// 查重弹窗顶部的临时提示（复制结果）
+    dup_hint: Option<String>,
     /// 勾选的录入，下标是 `dup_entries` 的
     deduct_open: bool,
     deduct_region: usize,
@@ -477,6 +481,8 @@ pub struct ViewerApp {
     order_tab: OrderTab,
     /// 已撤回消息（持久化）：重新导入时据此过滤原消息。
     revoked: HashMap<crate::revoked::RevokeKey, crate::revoked::RevokedRow>,
+    /// 已删除注单（持久化）：清空注单 / 重新导入都不会再出现，可右键还原。
+    deleted: HashMap<crate::deleted::DeletedKey, crate::deleted::DeletedRow>,
     last_update: String,
     import_rx: Option<Receiver<ImportMsg>>,
 
@@ -590,6 +596,26 @@ pub struct ViewerApp {
     /// 右键菜单点中的动作。用持久状态而不是局部变量，避免多 pass 时丢事件。
     pending_source_action:
         Option<(egui::Id, SourceMenuAction, Option<egui::text::CCursorRange>)>,
+    /// 原文里选中文字后，右侧滑出的「属性词 / 生肖 / 玩法」速查抽屉。
+    attr_drawer_open: bool,
+    /// 抽屉跟随的原文编辑框：切换注单 / 关闭详情时自动收起。
+    attr_drawer_for: Option<egui::Id>,
+    /// 抽屉打开期间的原文选区：点面板按钮时文本框可能已把选区折叠成光标，
+    /// 插入仍然要按原来的选中内容替换。
+    attr_drawer_sel: Option<(egui::Id, egui::text::CCursorRange)>,
+    /// 上一帧抽屉的屏幕矩形：用来判断指针是否点在抽屉上（避免焦点一闪就收起）。
+    attr_drawer_rect: egui::Rect,
+    /// 手动收起（× / Esc）后不再被「光标在文本框里」立刻重新打开，
+    /// 直到再次点文本框或焦点离开后回来。
+    attr_drawer_dismissed: bool,
+    /// 抽屉当前标签：0 快捷文字 / 1 快捷数字 / 2 筛选号码。
+    attr_drawer_tab: usize,
+    /// 左侧快捷栏当前高亮的键。
+    attr_drawer_side: usize,
+    /// 筛选号码页里选中的号码。
+    attr_drawer_selected: BTreeSet<u32>,
+    /// 「光标进入原文时自动弹出速查面板」开关（持久化到 `XZG_Data\prefs.txt`）。
+    attr_drawer_auto: bool,
 
     // 关键词设置
     keywords: KeywordSettings,
@@ -856,6 +882,7 @@ impl ViewerApp {
             orders_state: OrdersState::Idle,
             order_tab: OrderTab::Active,
             revoked: crate::revoked::load(),
+            deleted: crate::deleted::load(),
             last_update: String::new(),
             import_rx: None,
             selection_dirty: true,
@@ -916,6 +943,15 @@ impl ViewerApp {
             ocr_msg: None,
             source_sel_snapshot: None,
             pending_source_action: None,
+            attr_drawer_open: false,
+            attr_drawer_for: None,
+            attr_drawer_sel: None,
+            attr_drawer_rect: egui::Rect::NOTHING,
+            attr_drawer_dismissed: false,
+            attr_drawer_tab: 1,
+            attr_drawer_side: 9,
+            attr_drawer_selected: BTreeSet::new(),
+            attr_drawer_auto: crate::prefs::get(crate::prefs::ATTR_DRAWER_AUTO, true),
             keywords: keywords::load(),
             keywords_open: false,
             keyword_section: Section::Play,
@@ -1164,6 +1200,10 @@ impl ViewerApp {
         self.source_sel_snapshot = None;
         self.pending_source_action = None;
         self.edit_text.clear();
+        self.attr_drawer_open = false;
+        self.attr_drawer_for = None;
+        self.attr_drawer_sel = None;
+        self.attr_drawer_dismissed = false;
         self.keywords_open = false;
         self.replacements_open = false;
         self.odds_open = false;
@@ -1393,7 +1433,13 @@ impl ViewerApp {
         // 「已撤回」记录里的原消息。后者让同一条提示被重复处理（监控每次回看、
         // 重新导入）时保持幂等：原消息已从列表移除，仍能重新命中已记录的那条，
         // 不会退而误伤同发送人更早的普通消息。
+        //
+        // 「引用」页签里的消息同样要进候选池：引用消息被撤回时，目标就是这条
+        // 引用本身。漏掉它时，带 id 的提示找不到目标（撤回不生效，引用一直留着），
+        // 没有 id 的旧库提示还会退化成「同发送人最近一条」，把该会员更早的真实
+        // 注单（往往就是被引用的那条）误记成已撤回，重新导入时被过滤掉。
         let mut prior_candidates: Vec<MsgRow> = self.orders.clone();
+        prior_candidates.extend(self.references.clone());
         prior_candidates.extend(revoked_candidates(&self.revoked));
         let (self_wxid, name_to_usr) = match &self.state {
             State::Ready(d) => {
@@ -1432,8 +1478,18 @@ impl ViewerApp {
                 );
                 continue;
             }
-            // 已撤回名单里的原消息：重新导入也不再出现。
-            if self.revoked.contains_key(&revoke_key_of(&r)) {
+            // 已撤回名单里的原消息：重新导入也不再出现。同一秒同发送人可能撞 key，
+            // 再比正文，避免连带隐藏还能在微信里看到的另一条。
+            if self
+                .revoked
+                .get(&revoke_key_of(&r))
+                .is_some_and(|rec| revoked_is_row(rec, &r))
+            {
+                continue;
+            }
+            // 已删除名单里的注单：清空注单后再导入也不会重新出现在「未撤回」，
+            // 只有右键「已删除」页签里的记录并「还原」才会回来。
+            if self.deleted.contains_key(&deleted_key_of(&r)) {
                 continue;
             }
             // 引用不参与注单转换，进「引用列表」独立窗口；优先于下面的占位过滤：
@@ -1493,7 +1549,7 @@ impl ViewerApp {
                 self.orders.push(r);
             }
         }
-        self.orders.sort_by_key(|r| r.sort);
+        self.orders.sort_by_key(order_sort_key);
         self.references.sort_by_key(|r| r.sort);
         if new_reference {
             // 每来一条新引用都弹到最前，并让列表回到最新一条。
@@ -1540,13 +1596,15 @@ impl ViewerApp {
             nick: target.nick.clone(),
             kind: target.kind.clone(),
             content: target.content.clone(),
+            local_id: target.local_id,
         };
         if self.revoked.get(&key) != Some(&record) {
-            self.revoked.insert(key.clone(), record);
+            self.revoked.insert(key.clone(), record.clone());
             crate::revoked::save(&self.revoked);
         }
 
-        // 从注单 / 引用里移除（被撤回的可能本来就不在列表里）。
+        // 从注单 / 引用里移除（被撤回的可能本来就不在列表里）。只移除正文
+        // 一致的那条：同一秒同发送人的其它消息 key 相同，不能一起删。
         let row_key = (
             target.sort,
             target.chat.clone(),
@@ -1554,16 +1612,18 @@ impl ViewerApp {
             target.content.clone(),
             target.local_id,
         );
-        self.orders.retain(|o| revoke_key_of(o) != key);
+        self.orders
+            .retain(|o| !(revoke_key_of(o) == key && revoked_is_row(&record, o)));
         self.order_keys.remove(&row_key);
         self.auto_converted.remove(&edit_key(&target));
         self.info_hit_cache.clear();
-        self.references.retain(|r| revoke_key_of(r) != key);
+        self.references
+            .retain(|r| !(revoke_key_of(r) == key && revoked_is_row(&record, r)));
         self.reference_keys.remove(&row_key);
         if self
             .selected_order_row
             .as_ref()
-            .is_some_and(|s| revoke_key_of(s) == key)
+            .is_some_and(|s| revoke_key_of(s) == key && revoked_is_row(&record, s))
         {
             self.selected_order_row = None;
             self.selected_order_key = None;
@@ -1790,6 +1850,257 @@ impl ViewerApp {
         }
     }
 
+    /// 速查抽屉里点了一个词：插入到原文光标处（有选区就替换选区）。
+    ///
+    /// 插入后仍保持选中，可以连续点多个词；同时像手改一样安排自动提交。
+    fn insert_source_word(&mut self, ctx: &egui::Context, id: egui::Id, word: &str) {
+        use egui::text::{CCursor, CCursorRange};
+
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        // 点面板按钮时文本框会失焦、光标状态可能被清掉：优先用最后一帧记下的光标 / 选区。
+        let saved = self
+            .attr_drawer_sel
+            .as_ref()
+            .filter(|(saved_id, _)| *saved_id == id)
+            .map(|(_, r)| *r);
+        let Some(range) = saved.or_else(|| state.cursor.char_range()) else {
+            return;
+        };
+        let range = range.as_sorted_char_range();
+        let byte_at = |text: &str, ci: usize| {
+            text.char_indices()
+                .nth(ci)
+                .map(|(b, _)| b)
+                .unwrap_or(text.len())
+        };
+        let (start, end) = (range.start.0, range.end.0);
+        let bs = byte_at(&self.edit_text, start);
+        let be = byte_at(&self.edit_text, end);
+        self.edit_text.replace_range(bs..be, word);
+        let at = start + word.chars().count();
+        let new_range = CCursorRange::two(CCursor::new(start), CCursor::new(at));
+        state.cursor.set_char_range(Some(new_range));
+        state.store(ctx, id);
+        self.attr_drawer_sel = Some((id, new_range));
+        // 点击按钮会把焦点从文本框移走，插完再还回去，方便继续打字。
+        ctx.memory_mut(|m| m.request_focus(id));
+        self.schedule_edit_autosubmit(ctx);
+    }
+
+    /// 光标落进原文长文本框后，从窗口右侧滑出的快捷投注面板。
+    ///
+    /// 按原型 HTML 复刻：顶部三个标签、左侧竖排快捷栏、右侧内容区、底部清空 / 确定。
+    /// 宽度固定 300，贴边不遮罩，滑入 / 滑出用 `animate_value_with_time` 做位移动画。
+    fn attr_drawer(&mut self, ctx: &egui::Context, edit_id: egui::Id, bounds: Rect) {
+        if self.attr_drawer_for != Some(edit_id) {
+            return;
+        }
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let t = ctx.animate_value_with_time(
+            egui::Id::unique(("attr_drawer_anim", edit_id)),
+            if self.attr_drawer_open { 1.0 } else { 0.0 },
+            0.18,
+        );
+        if t <= 0.001 {
+            if close {
+                self.attr_drawer_open = false;
+                self.attr_drawer_sel = None;
+                self.attr_drawer_dismissed = true;
+            }
+            return;
+        }
+        let screen = bounds;
+        let x = screen.right() - DRAWER_W * t;
+        let tab = self.attr_drawer_tab;
+        let side = self.attr_drawer_side;
+        let selected = self.attr_drawer_selected.clone();
+        let mut act: Option<DrawerAct> = None;
+        let inner = egui::Area::new(egui::Id::unique(("attr_drawer", edit_id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(x, screen.top()))
+            .show(ctx, |ui| {
+                ui.set_width(DRAWER_W);
+                ui.set_height(screen.height());
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, DR_BORDER))
+                    .corner_radius(CornerRadius {
+                        nw: 8,
+                        sw: 8,
+                        ne: 0,
+                        se: 0,
+                    })
+                    .inner_margin(Margin::ZERO)
+                    .show(ui, |ui| {
+                        ui.set_width(DRAWER_W);
+                        ui.set_height(screen.height() - 2.0);
+                        drawer_tabs(ui, tab, &mut act);
+                        // 主体：左侧固定 70 的快捷栏 + 右侧滚动内容。
+                        let body_h = (screen.height() - 2.0 - 38.0 - 46.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(DRAWER_W, body_h),
+                            Layout::left_to_right(Align::Min),
+                            |ui| {
+                                drawer_sidebar(ui, body_h, side, &mut act);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(DRAWER_W - 70.0, body_h),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(DRAWER_W - 70.0);
+                                        ui.set_height(body_h);
+                                        egui::ScrollArea::vertical()
+                                            .auto_shrink([false, false])
+                                            .id_salt("attr_drawer_body")
+                                            .show(ui, |ui| {
+                                                ui.add_space(10.0);
+                                                let inner_w =
+                                                    (ui.available_width() - 20.0).max(80.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(10.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(inner_w);
+                                                        match tab {
+                                                            0 => drawer_text_tab(ui, &mut act),
+                                                            1 => drawer_number_tab(ui, &mut act),
+                                                            _ => drawer_filter_tab(
+                                                                ui, &selected, &mut act,
+                                                            ),
+                                                        }
+                                                    });
+                                                });
+                                                ui.add_space(10.0);
+                                            });
+                                    },
+                                );
+                            },
+                        );
+                        drawer_footer(ui, &mut act);
+                        // 右上角 × 叠在标签栏右侧。
+                        let close_rect = Rect::from_min_size(
+                            pos2(DRAWER_W - 66.0, 6.0),
+                            Vec2::splat(26.0),
+                        );
+                        if drawer_flat_button(
+                            ui,
+                            close_rect,
+                            "×",
+                            DR_GRAY,
+                            Color32::TRANSPARENT,
+                            Color32::TRANSPARENT,
+                        ) {
+                            close = true;
+                        }
+                    });
+            });
+        self.attr_drawer_rect = inner.response.rect;
+        if close {
+            self.attr_drawer_open = false;
+            self.attr_drawer_sel = None;
+            self.attr_drawer_dismissed = true;
+        }
+        if let Some(act) = act {
+            match act {
+                DrawerAct::Tab(i) => self.attr_drawer_tab = i,
+                DrawerAct::Side(i) => {
+                    self.attr_drawer_side = i;
+                    match DRAWER_SIDEBAR[i] {
+                        "回删" => self.source_backspace(ctx, edit_id),
+                        "换行" => self.insert_source_word(ctx, edit_id, "\n"),
+                        // 「预设快捷」还没有内容，点一下只高亮。
+                        "预设快捷" => {}
+                        w => self.insert_source_word(ctx, edit_id, w),
+                    }
+                }
+                DrawerAct::Insert(w) => {
+                    self.attr_drawer_open = true;
+                    self.insert_source_word(ctx, edit_id, w);
+                }
+                DrawerAct::InsertOwned(s) => {
+                    self.attr_drawer_open = true;
+                    self.insert_source_word(ctx, edit_id, &s);
+                }
+                DrawerAct::Clear => self.source_clear(ctx, edit_id),
+                DrawerAct::Close => {
+                    self.attr_drawer_open = false;
+                    self.attr_drawer_sel = None;
+                    self.attr_drawer_dismissed = true;
+                }
+                DrawerAct::ToggleNumber(n) => {
+                    if !self.attr_drawer_selected.insert(n) {
+                        self.attr_drawer_selected.remove(&n);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 面板「回删」：删掉选区，没有选区就删光标前一个字。
+    fn source_backspace(&mut self, ctx: &egui::Context, id: egui::Id) {
+        use egui::text::{CCursor, CCursorRange};
+
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        let saved = self
+            .attr_drawer_sel
+            .as_ref()
+            .filter(|(saved_id, _)| *saved_id == id)
+            .map(|(_, r)| *r);
+        let Some(range) = saved.or_else(|| state.cursor.char_range()) else {
+            return;
+        };
+        let range = range.as_sorted_char_range();
+        let (mut start, end) = (range.start.0, range.end.0);
+        if start >= end {
+            start = start.saturating_sub(1);
+        }
+        if start >= end {
+            return;
+        }
+        let byte_at = |text: &str, ci: usize| {
+            text.char_indices()
+                .nth(ci)
+                .map(|(b, _)| b)
+                .unwrap_or(text.len())
+        };
+        let (bs, be) = (byte_at(&self.edit_text, start), byte_at(&self.edit_text, end));
+        self.edit_text.replace_range(bs..be, "");
+        let new_range = CCursorRange::one(CCursor::new(start));
+        state.cursor.set_char_range(Some(new_range));
+        state.store(ctx, id);
+        self.attr_drawer_sel = Some((id, new_range));
+        ctx.memory_mut(|m| m.request_focus(id));
+        self.schedule_edit_autosubmit(ctx);
+    }
+
+    /// 面板「清空」：清空原文。
+    fn source_clear(&mut self, ctx: &egui::Context, id: egui::Id) {
+        use egui::text::{CCursor, CCursorRange};
+
+        self.edit_text.clear();
+        let new_range = CCursorRange::one(CCursor::new(0));
+        if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+            state.cursor.set_char_range(Some(new_range));
+            state.store(ctx, id);
+        }
+        self.attr_drawer_sel = Some((id, new_range));
+        ctx.memory_mut(|m| m.request_focus(id));
+        self.schedule_edit_autosubmit(ctx);
+    }
+
+    /// 手动改原文后统一安排自动提交。
+    fn schedule_edit_autosubmit(&mut self, ctx: &egui::Context) {
+        if let Some(key) = self.selected_order_key.clone() {
+            let wait = Duration::from_millis(500);
+            self.edit_autosubmit = Some((Instant::now() + wait, key));
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// 指针是否落在速查抽屉上（用上一帧的矩形）：点在抽屉按钮上不算「焦点离开」。
+    fn pointer_on_attr_drawer(&self, ctx: &egui::Context) -> bool {
+        ctx.pointer_hover_pos()
+            .is_some_and(|p| self.attr_drawer_rect.contains(p))
+    }
+
     /// 保存详情面板里改过的时间，并同步列表行。
     fn save_order_time(&mut self) {
         let Some(row) = self.selected_order_row.clone() else {
@@ -1808,6 +2119,9 @@ impl ViewerApp {
         if let Some(sel) = &mut self.selected_order_row {
             sel.time = time;
         }
+        // 改时间等于换位置：按新时间重排列表，并让列表滚到这条。
+        self.orders.sort_by_key(order_sort_key);
+        self.scroll_to_order = true;
     }
 
     /// 已手动取消存疑的注单：转换结果不再标存疑。
@@ -1836,9 +2150,26 @@ impl ViewerApp {
         }
     }
 
-    /// 从当前注单列表删除一条（只影响本程序，不改微信数据；重新导入会恢复）。
+    /// 从当前注单列表删除一条（只影响本程序，不改微信数据）。
+    /// 删除会落盘到「已删除」，清空注单 / 重新导入都不会再出现；可右键还原。
     fn delete_order(&mut self, row: &MsgRow) {
         let key = edit_key(row);
+        // 先记删除名单，再动列表：中途 return 也不会漏记。
+        let record = crate::deleted::DeletedRow {
+            sort: row.sort,
+            local_id: row.local_id,
+            chat: row.chat.clone(),
+            sender: row.sender.clone(),
+            time: row.time.clone(),
+            nick: row.nick.clone(),
+            kind: row.kind.clone(),
+            content: row.content.clone(),
+        };
+        let dkey = deleted_key_of(row);
+        if self.deleted.get(&dkey) != Some(&record) {
+            self.deleted.insert(dkey, record);
+            crate::deleted::save(&self.deleted);
+        }
         // 删除前先记下它在当前可见列表里的位置：删完选中上一条。
         let old_pos = self
             .visible_order_indices()
@@ -5876,7 +6207,8 @@ impl ViewerApp {
                 "查重 · 三中三",
                 "只看，不减额。减额请用「减额」按钮",
                 760.0,
-                None,
+                // 固定高度（与「减额」弹窗一致），展开 / 收起不会让窗口跳动。
+                Some(ctx.content_rect().height() * 0.95),
                 0.9,
                 |ui| xiaoma_modals::dup_body(xm, draw_sets, ui),
             );
@@ -7065,6 +7397,8 @@ impl ViewerApp {
 
     /// 右侧详情面板：左侧为注单原文，右侧为「彩种 / 玩法 / 内容 / 注数 / 单注 / 小计」表格。
     fn detail_panel(&mut self, ui: &mut egui::Ui) {
+        // 抽屉要正好覆盖「header 之下、footer 之上」的整块高度。
+        let panel_bounds = ui.max_rect();
         egui::Frame::new()
             .fill(CARD)
             // 左侧留白 2px；明细表格右缘距窗口 5px。
@@ -7148,6 +7482,23 @@ impl ViewerApp {
                                         ui.label(
                                             RichText::new("时间").size(10.5).color(SUB),
                                         );
+                                        ui.add_space(8.0);
+                                        let auto = ui.add(egui::Checkbox::new(
+                                            &mut self.attr_drawer_auto,
+                                            RichText::new("速查面板").size(10.5),
+                                        ));
+                                        let auto = auto.on_hover_text(
+                                            "光标进入原文时，右侧自动弹出属性词 / 号码速查面板",
+                                        );
+                                        if auto.changed() {
+                                            crate::prefs::set(
+                                                crate::prefs::ATTR_DRAWER_AUTO,
+                                                self.attr_drawer_auto,
+                                            );
+                                            if !self.attr_drawer_auto {
+                                                self.attr_drawer_open = false;
+                                            }
+                                        }
                                     });
                                 });
                                 if time_changed {
@@ -7370,6 +7721,38 @@ impl ViewerApp {
                                                 // （参考项目按 selectionStart/End 判，不 trim）。
                                                 let has_any_sel =
                                                     sel_range.is_some_and(|r| !r.is_empty());
+                                                // 光标落进原文长文本框就弹出右侧速查抽屉；
+                                                // 焦点移走（点表格 / 别处）时收起。
+                                                // 点抽屉按钮时焦点短暂离开，但指针在抽屉上，
+                                                // 不在这里收起，避免闪一下。
+                                                if edit_out.response.has_focus() {
+                                                    // 记住光标 / 选区：点面板按钮时文本框会
+                                                    // 失焦，光标状态可能被清掉，插入要靠这份快照。
+                                                    if let Some(r) = sel_range {
+                                                        self.attr_drawer_sel = Some((edit_id, r));
+                                                    }
+                                                    if !self.attr_drawer_auto {
+                                                        // 用户关掉了自动弹出：保持收起。
+                                                        self.attr_drawer_open = false;
+                                                    } else {
+                                                        if self.attr_drawer_for != Some(edit_id) {
+                                                            self.attr_drawer_for = Some(edit_id);
+                                                            self.attr_drawer_dismissed = false;
+                                                        }
+                                                        // 再点一下文本框，等于重新唤起。
+                                                        if edit_out.response.clicked() {
+                                                            self.attr_drawer_dismissed = false;
+                                                        }
+                                                        if !self.attr_drawer_dismissed {
+                                                            self.attr_drawer_open = true;
+                                                        }
+                                                    }
+                                                } else if self.attr_drawer_for == Some(edit_id) {
+                                                    self.attr_drawer_dismissed = false;
+                                                    if !self.pointer_on_attr_drawer(ui.ctx()) {
+                                                        self.attr_drawer_open = false;
+                                                    }
+                                                }
                                                 let can_drag = has_sel
                                                     && convert::insert_drag_text(
                                                         &sel_text,
@@ -7689,6 +8072,9 @@ impl ViewerApp {
                             },
                         );
                     });
+                    // 原文里光标一落进来，右侧滑出快捷投注面板（固定 300 宽，
+                    // 高度只占 header 与 footer 之间的部分）。
+                    self.attr_drawer(ui.ctx(), edit_id, panel_bounds);
                 } else {
                     empty_detail(
                         ui,
@@ -7700,8 +8086,9 @@ impl ViewerApp {
     }
 
     fn orders_panel(&mut self, ui: &mut egui::Ui, data: &AppData) {
-        // 已撤回页签只显示当前时段内的记录，计数也按这个范围算。
+        // 已撤回 / 已删除页签只显示当前时段内的记录，计数也按这个范围算。
         let revoked_count = self.revoked_in_range().len();
+        let deleted_count = self.deleted_in_range().len();
         // 标题行右侧的紧凑时段：`11-26 17:00–21:30`，完整说明放悬停。
         let range_short = format!(
             "{}月{}日 {}–{}",
@@ -7749,7 +8136,7 @@ impl ViewerApp {
                             .on_hover_text(range_tip);
                     });
                 });
-                // 三个页签：未撤回 / 引用 / 已撤回。
+                // 四个页签：未撤回 / 引用 / 已撤回 / 已删除。
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -7757,6 +8144,7 @@ impl ViewerApp {
                         (OrderTab::Active, format!("未撤回 {}", self.orders.len())),
                         (OrderTab::References, format!("引用 {}", self.references.len())),
                         (OrderTab::Revoked, format!("已撤回 {revoked_count}")),
+                        (OrderTab::Deleted, format!("已删除 {deleted_count}")),
                     ];
                     for (tab, label) in tabs {
                         if order_tab_button(ui, &label, self.order_tab == tab).clicked() {
@@ -7769,10 +8157,11 @@ impl ViewerApp {
                 if self.order_tab != OrderTab::Active {
                     hairline(ui);
                     ui.add_space(3.0);
-                    if self.order_tab == OrderTab::References {
-                        self.reference_tab_ui(ui);
-                    } else {
-                        self.revoked_tab_ui(ui);
+                    match self.order_tab {
+                        OrderTab::References => self.reference_tab_ui(ui),
+                        OrderTab::Revoked => self.revoked_tab_ui(ui),
+                        OrderTab::Deleted => self.deleted_tab_ui(ui),
+                        OrderTab::Active => {}
                     }
                     return;
                 }
@@ -8004,8 +8393,7 @@ impl ViewerApp {
     /// 「已撤回」页签：本地持久化的已撤回消息。
     fn revoked_tab_ui(&mut self, ui: &mut egui::Ui) {
         let mut rows = self.revoked_in_range();
-        if rows.is_empty() {
-            empty_state(ui, "当前时段暂无已撤回消息");
+        if rows.is_empty() {            empty_state(ui, "当前时段暂无已撤回消息");
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new("对方撤回消息后会自动记录在这里，重新导入也不会再出现。")
@@ -8016,12 +8404,13 @@ impl ViewerApp {
             return;
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.sort));
+        let mut unrevoke: Option<crate::revoked::RevokeKey> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("revoked_tab_scroll")
             .show(ui, |ui| {
                 for r in rows {
-                    egui::Frame::new()
+                    let card = egui::Frame::new()
                         .fill(CARD)
                         .stroke(Stroke::new(1.0, BORDER))
                         .corner_radius(CornerRadius::same(8))
@@ -8054,9 +8443,195 @@ impl ViewerApp {
                             ui.add_space(2.0);
                             ui.label(RichText::new(&r.content).size(12.0).color(TEXT));
                         });
+                    // Frame 的 response 默认只感知悬停，这里补上点击才能右键。
+                    card.response.interact(Sense::click()).context_menu(|ui| {
+                        compact_context_menu(ui);
+                        let undo =
+                            egui::Button::new(RichText::new("取消撤回").size(12.0).color(GREEN));
+                        if ui.add(undo).clicked() {
+                            unrevoke = Some(r.key());
+                            ui.close();
+                        }
+                    });
                     ui.add_space(6.0);
                 }
             });
+        if let Some(key) = unrevoke {
+            self.unrevoke_row(&key);
+        }
+    }
+
+    /// 取消一条「已撤回」记录（误标时用）：删掉记录，并把原消息放回列表。
+    fn unrevoke_row(&mut self, key: &crate::revoked::RevokeKey) {
+        let Some(rec) = self.revoked.remove(key) else {
+            return;
+        };
+        crate::revoked::save(&self.revoked);
+        // 1 版记录没存 local_id，重建出来的行和库里对不上，只能重新导入时回来。
+        if rec.local_id <= 0 {
+            self.last_update = now_hms();
+            return;
+        }
+        let row = MsgRow {
+            kind: rec.kind,
+            nick: rec.nick,
+            content: rec.content,
+            time: rec.time,
+            sort: rec.sort,
+            local_id: rec.local_id,
+            chat: rec.chat,
+            sender: rec.sender,
+            link_url: None,
+            quote: None,
+            revoke_target: None,
+        };
+        if row.kind == "引用" {
+            let key = (
+                row.sort,
+                row.chat.clone(),
+                row.nick.clone(),
+                row.content.clone(),
+                row.local_id,
+            );
+            if self.reference_keys.insert(key) {
+                self.references.push(row);
+            }
+            self.last_update = now_hms();
+            return;
+        }
+        let key = (
+            row.sort,
+            row.chat.clone(),
+            row.nick.clone(),
+            row.content.clone(),
+            row.local_id,
+        );
+        if !self.order_keys.insert(key) {
+            return;
+        }
+        // 与导入时一致：入列前先跑一次转换，选中时直接显示明细。
+        let ekey = edit_key(&row);
+        let mut conv = safe_convert(&row.content, &self.keywords, &self.replacements);
+        self.apply_doubt_override(&ekey, &mut conv);
+        self.auto_converted.insert(ekey, conv);
+        self.orders.push(row);
+        self.orders.sort_by_key(order_sort_key);
+        self.last_update = now_hms();
+    }
+
+    /// 「已删除」页签：本地持久化的删除记录，右键可还原。
+    fn deleted_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut rows: Vec<crate::deleted::DeletedRow> = self
+            .deleted_in_range()
+            .into_iter()
+            .cloned()
+            .collect();
+        if rows.is_empty() {
+            empty_state(ui, "当前时段暂无已删除注单");
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("在「未撤回」里右键删除的注单会记在这里，右键记录可以还原。")
+                        .size(10.5)
+                        .color(SUB),
+                );
+            });
+            return;
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse(r.sort));
+        let mut restore: Option<crate::deleted::DeletedKey> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("deleted_tab_scroll")
+            .show(ui, |ui| {
+                for r in &rows {
+                    let card = egui::Frame::new()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&r.time).size(10.5).color(SUB));
+                                if !r.nick.is_empty() {
+                                    ui.label(
+                                        RichText::new(&r.nick)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(TEXT),
+                                    );
+                                }
+                                ui.with_layout(
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("已删除")
+                                                .size(10.0)
+                                                .strong()
+                                                .color(RED)
+                                                .background_color(RED_BG),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(&r.content).size(12.0).color(TEXT));
+                        });
+                    // Frame 的 response 默认只感知悬停，这里补上点击才能右键。
+                    card.response.interact(Sense::click()).context_menu(|ui| {
+                        compact_context_menu(ui);
+                        let restore_btn =
+                            egui::Button::new(RichText::new("还原").size(12.0).color(GREEN));
+                        if ui.add(restore_btn).clicked() {
+                            restore = Some(r.key());
+                            ui.close();
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+        if let Some(key) = restore {
+            self.restore_deleted(&key);
+        }
+    }
+
+    /// 把一条已删除记录放回「未撤回」。
+    fn restore_deleted(&mut self, key: &crate::deleted::DeletedKey) {
+        let Some(rec) = self.deleted.remove(key) else {
+            return;
+        };
+        crate::deleted::save(&self.deleted);
+        let row = MsgRow {
+            kind: rec.kind,
+            nick: rec.nick,
+            content: rec.content,
+            time: rec.time,
+            sort: rec.sort,
+            local_id: rec.local_id,
+            chat: rec.chat,
+            sender: rec.sender,
+            link_url: None,
+            quote: None,
+            revoke_target: None,
+        };
+        let key = (
+            row.sort,
+            row.chat.clone(),
+            row.nick.clone(),
+            row.content.clone(),
+            row.local_id,
+        );
+        if !self.order_keys.insert(key) {
+            return;
+        }
+        // 与导入时一致：入列前先跑一次转换，选中时直接显示明细。
+        let ekey = edit_key(&row);
+        let mut conv = safe_convert(&row.content, &self.keywords, &self.replacements);
+        self.apply_doubt_override(&ekey, &mut conv);
+        self.auto_converted.insert(ekey, conv);
+        self.orders.push(row);
+        self.orders.sort_by_key(order_sort_key);
+        self.last_update = now_hms();
     }
 
     /// 当前分组 / 成员过滤下要显示的注单下标（保持原列表顺序）。
@@ -10530,7 +11105,7 @@ impl ViewerApp {
         self.order_keys.insert(key.clone());
         self.auto_converted.insert(edit_key(&row), out.clone());
         self.orders.push(row.clone());
-        self.orders.sort_by_key(|r| r.sort);
+        self.orders.sort_by_key(order_sort_key);
         // 还没导入/监控过消息时，列表停在 Idle；有手动注单后要能显示出来。
         if matches!(self.orders_state, OrdersState::Idle) {
             self.orders_state = OrdersState::Ready;
@@ -11351,6 +11926,19 @@ impl ViewerApp {
         let start = start_ts.saturating_mul(1000);
         let end = end_ts.saturating_mul(1000).saturating_add(999);
         self.revoked
+            .values()
+            .filter(|r| r.sort >= start && r.sort <= end)
+            .collect()
+    }
+
+    /// 当前时段内的已删除记录（按原消息的 sort 毫秒判断）。
+    fn deleted_in_range(&self) -> Vec<&crate::deleted::DeletedRow> {
+        let Some((start_ts, end_ts)) = self.import_range_ts() else {
+            return self.deleted.values().collect();
+        };
+        let start = start_ts.saturating_mul(1000);
+        let end = end_ts.saturating_mul(1000).saturating_add(999);
+        self.deleted
             .values()
             .filter(|r| r.sort >= start && r.sort <= end)
             .collect()
@@ -12203,6 +12791,31 @@ fn edit_key(r: &MsgRow) -> EditKey {
     (r.sort, r.chat.clone(), r.sender.clone(), r.local_id)
 }
 
+/// 列表排序键：改过「时间」的注单要按新时间排到对应位置。
+/// 以原消息的时间为基准，把「新时间 − 原时间」的分钟差平移到 `sort` 上，
+/// 日期仍是原消息那天；没改过、或时间写得不规范时就是原始 `sort`。
+fn order_sort_key(row: &MsgRow) -> i64 {
+    let Some(minutes) = clock_minutes(&row.time) else {
+        return row.sort;
+    };
+    let Some(dt) = Local.timestamp_millis_opt(row.sort).single() else {
+        return row.sort;
+    };
+    let original = dt.hour() as i64 * 60 + dt.minute() as i64;
+    row.sort + (minutes - original) * 60_000
+}
+
+/// 解析 `9:05` / `09:05`（秒可有可无），返回当天第几分钟。
+fn clock_minutes(text: &str) -> Option<i64> {
+    let mut parts = text.trim().split(':');
+    let hour: i64 = parts.next()?.trim().parse().ok()?;
+    let minute: i64 = parts.next()?.trim().parse().ok()?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+        return None;
+    }
+    Some(hour * 60 + minute)
+}
+
 /// 表情 / 语音消息在正文里只有占位文字（`[表情]` / `[语音]`），没有可投注的
 /// 内容，导入时直接丢弃，不进注单列表。
 fn is_media_placeholder(content: &str) -> bool {
@@ -12969,28 +13582,44 @@ mod tests {
             revoke_target: None,
         };
 
-        // 群聊：按撤回提示里的昵称匹配，取该发送人最近一条。
+        // 群聊：按撤回提示里的昵称匹配。没有 id 时只认「同 sort」的那条。
         let orders = vec![
-            msg("g1@chatroom", "u2", "李四", "别人的消息", 1000),
-            msg("g1@chatroom", "u1", "张三", "更早的张三消息", 1500),
-            msg("g1@chatroom", "u1", "张三", "被撤回的消息", 2000),
+            msg("g1@chatroom", "u2", "李四", "别人的消息", 1_000),
+            msg("g1@chatroom", "u1", "张三", "更早的张三消息", 100_000),
+            msg("g1@chatroom", "u1", "张三", "被撤回的消息", 999_000),
         ];
+        let revoke = MsgRow {
+            sort: 999_000,
+            ..revoke
+        };
         let found = find_revoke_target(&revoke, &orders, &[], "self", &HashMap::new())
-            .expect("应该找到张三最近一条");
+            .expect("应该找到同 sort 的那条");
         assert_eq!(found.content, "被撤回的消息");
+        let revoke = MsgRow {
+            sort: 3000,
+            ..revoke
+        };
 
         // 群昵称 / 备注名对不上时，用「名字 → username」再匹配。
         let orders = vec![msg("g1@chatroom", "u1", "备注张三", "被撤回的消息", 2000)];
         let mut names = HashMap::new();
         names.insert("张三".to_string(), "u1".to_string());
+        let revoke = MsgRow {
+            sort: 2000,
+            ..revoke
+        };
         let found = find_revoke_target(&revoke, &orders, &[], "self", &names)
             .expect("名字映射应该能兜住");
         assert_eq!(found.content, "被撤回的消息");
+        let revoke = MsgRow {
+            sort: 3000,
+            ..revoke
+        };
 
-        // 「你撤回了一条消息」：匹配自己发的最近一条。
+        // 「你撤回了一条消息」：匹配自己发的、同样 sort 的那条。
         let revoke_self = MsgRow {
             content: "你撤回了一条消息".to_string(),
-            sort: 5000,
+            sort: 4000,
             local_id: 0,
             chat: "wxid_b".to_string(),
             ..revoke
@@ -13021,9 +13650,13 @@ mod tests {
             quote: None,
             revoke_target: None,
         };
-        let earlier = msg("更早的正常消息", "文字", 1500);
-        let revoked_original = msg("被撤回的注单", "文字", 2000);
-        let notice = msg("\"张三\" 撤回了一条消息", "撤回", 3000);
+        // 原消息不在「未撤回」列表里（已撤回后移除），也要能从候选池里重新命中。
+        let earlier = msg("更早的正常消息", "文字", 1_000);
+        let revoked_original = msg("被撤回的注单", "文字", 150_000);
+        let notice = MsgRow {
+            revoke_target: Some(150_000),
+            ..msg("\"张三\" 撤回了一条消息", "撤回", 200_000)
+        };
 
         let candidates = revoke_candidates(&[earlier, revoked_original, notice.clone()]);
         assert_eq!(candidates.len(), 2, "撤回提示本身不应进入候选池");
@@ -13031,7 +13664,62 @@ mod tests {
         let found = find_revoke_target(&notice, &candidates, &[], "self", &HashMap::new())
             .expect("应该找到被撤回的原消息");
         assert_eq!(found.content, "被撤回的注单");
-        assert_eq!(found.sort, 2000);
+        assert_eq!(found.sort, 150_000);
+    }
+
+    /// 没有 id、sort 也对不上时不再「取最近一条」：原消息撤回后库里剩下的上一条
+    /// 是另一条正常消息，猜它必然误删。
+    #[test]
+    fn revoke_without_id_never_guesses_nearest_message() {
+        let msg = |content: &str, sort: i64| MsgRow {
+            kind: "文字".to_string(),
+            nick: "张三".to_string(),
+            content: content.to_string(),
+            time: "21:00".to_string(),
+            sort,
+            local_id: 0,
+            chat: "g1@chatroom".to_string(),
+            sender: "u1".to_string(),
+            link_url: None,
+            quote: None,
+            revoke_target: None,
+        };
+        let notice = MsgRow {
+            kind: "撤回".to_string(),
+            nick: "系统".to_string(),
+            content: "\"张三\" 撤回了一条消息".to_string(),
+            time: "21:05".to_string(),
+            sort: 200_000,
+            local_id: 0,
+            chat: "g1@chatroom".to_string(),
+            sender: String::new(),
+            link_url: None,
+            quote: None,
+            revoke_target: None,
+        };
+        // 没有 id、只有一条「2 分钟内」的候选也不猜：它可能只是会员另一张还
+        // 留在微信里的注单，被撤回的那条已经不在库里。
+        assert!(find_revoke_target(
+            &notice,
+            &[msg("正常注单 A", 150_000)],
+            &[],
+            "self",
+            &HashMap::new(),
+        )
+        .is_none());
+        // 同 sort 才认。
+        let same_sort = MsgRow {
+            sort: 150_000,
+            ..notice
+        };
+        let found = find_revoke_target(
+            &same_sort,
+            &[msg("同 sort 的注单", 150_000)],
+            &[],
+            "self",
+            &HashMap::new(),
+        );
+        assert_eq!(found.expect("同 sort 应该命中").content, "同 sort 的注单");
     }
 
     /// 撤回提示带 newmsgid 时按原消息 id 精确匹配；原消息不在本批时不能
@@ -13147,9 +13835,20 @@ mod tests {
                 .is_none(),
             "不能把本批里的上一条消息当成撤回目标"
         );
-        // 监控时原消息是之前已经读到的旧消息 → 可以命中。
-        let found = find_revoke_target(&notice, &[order], &[], "self", &HashMap::new())
-            .expect("旧消息里的原消息应该命中");
+        // 监控时原消息是之前已经读到的旧消息：只看同 sort，不看「最近一条」，
+        // 否则会把这张还留在微信里的注单误记成已撤回。
+        assert!(
+            find_revoke_target(&notice, &[order.clone()], &[], "self", &HashMap::new())
+                .is_none(),
+            "sort 不同的旧消息不能猜成撤回目标"
+        );
+        // 撤回提示回填到原消息位置（同 sort）时才命中。
+        let in_place = MsgRow {
+            sort: order.sort,
+            ..notice
+        };
+        let found = find_revoke_target(&in_place, &[order], &[], "self", &HashMap::new())
+            .expect("同 sort 的旧消息应该命中");
         assert_eq!(found.content, "15.20.25三中三40");
     }
 
@@ -13202,6 +13901,50 @@ mod tests {
             find_revoke_target(&notice, &[], &[other], "self", &HashMap::new()).is_none(),
             "同 sort 但不是同一发送人，不能当成撤回目标"
         );
+
+        // 同 sort、同发送人还有第二条（sort_seq 为 0 的库按秒存 sort）：分不清是哪条，
+        // 不动，避免把还留在微信里的那条一起记成已撤回。
+        let sibling = row("同一秒的另一条", "u1", "张三", 2000);
+        let original = row("被撤回的注单", "u1", "张三", 2000);
+        assert!(
+            find_revoke_target(&notice, &[], &[original, sibling], "self", &HashMap::new())
+                .is_none(),
+            "同 sort 同发送人有多条时不猜"
+        );
+    }
+
+    /// 「已撤回」记录只隐藏正文一致的那一条：同秒同发送人的其它消息不受影响。
+    #[test]
+    fn revoked_record_only_matches_its_own_row() {
+        let revoke_row = |content: &str| MsgRow {
+            kind: "文字".to_string(),
+            nick: "张三".to_string(),
+            content: content.to_string(),
+            time: "21:00".to_string(),
+            sort: 2000,
+            local_id: 0,
+            chat: "g1@chatroom".to_string(),
+            sender: "u1".to_string(),
+            link_url: None,
+            quote: None,
+            revoke_target: None,
+        };
+        let record = crate::revoked::RevokedRow {
+            sort: 2000,
+            chat: "g1@chatroom".to_string(),
+            sender: "u1".to_string(),
+            time: "21:00".to_string(),
+            nick: "张三".to_string(),
+            kind: "文字".to_string(),
+            content: "被撤回的注单".to_string(),
+            local_id: 7,
+        };
+        assert!(super::revoked_is_row(&record, &revoke_row("被撤回的注单")));
+        // 同一秒的另一条消息 key 相同，但正文不同 → 不能跟着隐藏。
+        assert!(!super::revoked_is_row(
+            &record,
+            &revoke_row("还留在微信里的注单")
+        ));
     }
 
     /// 监控回看会重复投递同一条撤回提示（覆盖 sort 不前进的回填提示）。
@@ -13222,20 +13965,21 @@ mod tests {
             quote: None,
             revoke_target: None,
         };
-        let earlier = row("更早的普通消息", 1500);
-        let recorded = row("被撤回的注单", 2000);
+        // 更早的那条与提示 sort 不同，不会被当成目标。
+        let earlier = row("更早的普通消息", 300_000);
+        let recorded = row("被撤回的注单", 480_000);
         let notice = MsgRow {
             kind: "撤回".to_string(),
             nick: "系统".to_string(),
             content: "\"张三\" 撤回了一条消息".to_string(),
             time: "21:05".to_string(),
-            sort: 5000,
+            sort: 500_000,
             local_id: 0,
             chat: "g1@chatroom".to_string(),
             sender: String::new(),
             link_url: None,
             quote: None,
-            revoke_target: None,
+            revoke_target: Some(480_000),
         };
         let mut revoked = HashMap::new();
         revoked.insert(
@@ -13248,6 +13992,7 @@ mod tests {
                 nick: recorded.nick.clone(),
                 kind: recorded.kind.clone(),
                 content: recorded.content.clone(),
+                local_id: recorded.local_id,
             },
         );
 
@@ -13257,14 +14002,11 @@ mod tests {
         let found = find_revoke_target(&notice, &candidates, &[], "self", &HashMap::new())
             .expect("应该重新命中已记录的原消息");
         assert_eq!(found.content, "被撤回的注单");
-        assert_eq!(found.sort, 2000);
+        assert_eq!(found.sort, 480_000);
 
-        // 对照：没有「已撤回」记录时，同发送人更早的普通消息会被误当成目标，
-        // 所以重复处理提示时必须把已记录的原消息留在候选池里。
-        let plain = vec![row("更早的普通消息", 1500)];
-        let wrong = find_revoke_target(&notice, &plain, &[], "self", &HashMap::new())
-            .expect("没有记录时只能猜到更早的那条");
-        assert_eq!(wrong.content, "更早的普通消息");
+        // 对照：没有「已撤回」记录时，同发送人更早的普通消息不会被顶替成目标。
+        let plain = vec![row("更早的普通消息", 390_000)];
+        assert!(find_revoke_target(&notice, &plain, &[], "self", &HashMap::new()).is_none());
     }
 
     /// 同一会话同一 sort 有多条（同毫秒消息）时，带 id 的匹配也要用撤回人
@@ -13471,6 +14213,35 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].content, "b");
         assert_eq!(out[1].content, "c");
+    }
+
+    /// 改时间要按新时间换位置：排序键 = 原 sort 平移「新时间 − 原时间」。
+    #[test]
+    fn order_sort_key_follows_edited_time() {
+        use chrono::TimeZone as _;
+        let dt = super::Local
+            .with_ymd_and_hms(2026, 11, 22, 21, 3, 0)
+            .single()
+            .unwrap();
+        let sort = dt.timestamp_millis();
+        let row = |time: &str| MsgRow {
+            kind: "文字".into(),
+            nick: "张三".into(),
+            content: "三中三 1,2,3各10".into(),
+            time: time.into(),
+            sort,
+            local_id: 1,
+            chat: "g1@chatroom".into(),
+            sender: "wxid_a".into(),
+            link_url: None,
+            quote: None,
+            revoke_target: None,
+        };
+        assert_eq!(super::order_sort_key(&row("21:03")), sort);
+        assert!(super::order_sort_key(&row("9:05")) < sort);
+        assert!(super::order_sort_key(&row("23:59")) > sort);
+        // 时间字段写得不规范时不改顺序，仍然按原始 sort。
+        assert_eq!(super::order_sort_key(&row("乱写")), sort);
     }
 
     /// 同一秒发送的两条消息 sort 相同：编辑 / 取消存疑必须按 local_id 区分，
@@ -14245,6 +15016,550 @@ fn count_pill(ui: &mut egui::Ui, n: usize) {
 
 fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(11.0).strong().color(SUB));
+}
+
+// ---- 原文速查抽屉（右侧快捷投注面板，按原型 HTML 复刻） ----
+
+/// 抽屉固定宽度。
+const DRAWER_W: f32 = 300.0;
+const DR_RED: Color32 = Color32::from_rgb(0xff, 0x4d, 0x4f);
+const DR_BORDER: Color32 = Color32::from_rgb(0xe5, 0xe5, 0xe5);
+const DR_TEXT: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
+const DR_GRAY: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
+const DR_SIDE_BG: Color32 = Color32::from_rgb(0xf0, 0xf2, 0xf5);
+const DR_SIDE_LINE: Color32 = Color32::from_rgb(0xe0, 0xe0, 0xe0);
+const DR_BLUE: Color32 = Color32::from_rgb(0x18, 0x90, 0xff);
+const DR_BLUE_EDGE: Color32 = Color32::from_rgb(0x91, 0xd5, 0xff);
+const DR_GREEN: Color32 = Color32::from_rgb(0x52, 0xc4, 0x1a);
+const DR_YELLOW: Color32 = Color32::from_rgb(0xfa, 0xad, 0x14);
+const DR_BLUE_BG: Color32 = Color32::from_rgb(0xe6, 0xf7, 0xff);
+const DR_RED_BG: Color32 = Color32::from_rgb(0xff, 0xf1, 0xf0);
+const DR_GREEN_BG: Color32 = Color32::from_rgb(0xf6, 0xff, 0xed);
+const DR_YELLOW_BG: Color32 = Color32::from_rgb(0xff, 0xfb, 0xe6);
+const DR_NEUTRAL_BG: Color32 = Color32::from_rgb(0xfa, 0xfa, 0xfa);
+const DR_CELL_BG: Color32 = Color32::from_rgb(0xf0, 0xf0, 0xf0);
+
+const DRAWER_TABS: &[&str] = &["快捷文字", "快捷数字", "筛选号码"];
+
+/// 左侧竖排快捷栏：文字键和动作键（回删 / 换行）混排。
+const DRAWER_SIDEBAR: &[&str] = &[
+    "预设快捷", "回删", "换行", "各", "共", "X", "各包", "特码", "平特", "正码", "三中三",
+    "二中二", "特碰", "三中二", "二中特", "二连肖", "三连肖", "四连肖", "五连肖", "新澳",
+    "老澳", "香港",
+];
+
+/// 速查抽屉的文字页：属性词 / 生肖 / 玩法。
+const DRAWER_ATTR_WORDS: &[&str] = &[
+    "前肖", "后肖", "吉美", "凶丑", "阴性", "阳性", "单笔", "双笔", "天肖", "地肖", "白边", "黑中",
+    "女肖", "男肖", "琴", "棋", "书", "画", "春", "夏", "秋", "冬", "红肖", "蓝肖", "绿肖",
+    "家禽", "野兽",
+];
+const DRAWER_EXTRA_ATTRS: &[&str] = &[
+    "大", "小", "单", "双", "红波", "蓝波", "绿波", "金", "木", "水", "火", "土",
+];
+const DRAWER_ZODIACS: &[&str] = &[
+    "鼠", "牛", "虎", "兔", "龙", "蛇", "马", "羊", "猴", "鸡", "狗", "猪",
+];
+const DRAWER_PLAYS: &[&str] = &[
+    "特码", "平码", "平特", "特碰", "二中二", "三中三", "三中二", "一肖", "二连肖", "三连肖",
+    "二连尾", "三连尾", "五不中", "三中一",
+];
+
+/// 抽屉里这一帧点中的动作：画完再统一应用，面板内部不直接改 `self`。
+enum DrawerAct {
+    Tab(usize),
+    Side(usize),
+    Insert(&'static str),
+    InsertOwned(String),
+    Clear,
+    Close,
+    ToggleNumber(u32),
+}
+
+/// 面板方块键：圆角矩形 + 居中文字，悬停轻微加深。
+fn drawer_key(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: Vec2,
+    fg: Color32,
+    bg: Color32,
+    border: Stroke,
+    corner: CornerRadius,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, corner, bg);
+        if border.width > 0.0 {
+            painter.rect_stroke(rect, corner, border, egui::StrokeKind::Inside);
+        }
+        if resp.hovered() {
+            painter.rect_filled(rect, corner, Color32::from_black_alpha(8));
+        }
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional((size.y * 0.4).clamp(9.0, 12.0)),
+            fg,
+        );
+    }
+    resp
+}
+
+/// 01-49 号码格：按原型每 4 个一循环的蓝 / 红 / 绿 / 黄配色。
+fn drawer_num_key(ui: &mut egui::Ui, num: u32, cell: f32, selected: bool) -> egui::Response {
+    let (bg, fg) = match (num - 1) % 4 {
+        0 => (DR_BLUE_BG, DR_BLUE),
+        1 => (DR_RED_BG, DR_RED),
+        2 => (DR_GREEN_BG, DR_GREEN),
+        _ => (DR_YELLOW_BG, DR_YELLOW),
+    };
+    let border = if selected {
+        Stroke::new(1.0, DR_TEXT)
+    } else {
+        Stroke::NONE
+    };
+    let resp = drawer_key(
+        ui,
+        &format!("{num:02}"),
+        Vec2::splat(cell),
+        fg,
+        bg,
+        border,
+        CornerRadius::same(2),
+    );
+    if selected {
+        // 原型里选中是「半透明 + 深色描边」。
+        ui.painter().rect_filled(
+            resp.rect,
+            CornerRadius::same(2),
+            Color32::from_white_alpha(120),
+        );
+    }
+    resp
+}
+
+/// 一组方块键：`items` 是（文字, 前景, 底色, 描边色）。
+fn drawer_key_grid(
+    ui: &mut egui::Ui,
+    items: &[(&str, Color32, Color32, Color32)],
+    cols: usize,
+    h: f32,
+    gap: f32,
+    act: &mut Option<DrawerAct>,
+) {
+    let avail = ui.available_width();
+    let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
+        .floor()
+        .max(10.0);
+    ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+    for chunk in items.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (label, fg, bg, border) in chunk {
+                let resp = drawer_key(
+                    ui,
+                    label,
+                    Vec2::new(w, h),
+                    *fg,
+                    *bg,
+                    Stroke::new(1.0, *border),
+                    CornerRadius::same(2),
+                );
+                if resp.clicked() {
+                    *act = Some(DrawerAct::InsertOwned(label.to_string()));
+                }
+            }
+        });
+    }
+}
+
+/// 顶部三个标签：选中项红字 + 底部 30px 红色下划线。
+fn drawer_tabs(ui: &mut egui::Ui, active: usize, act: &mut Option<DrawerAct>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(DRAWER_W, 38.0), Sense::hover());
+    let tab_w = DRAWER_W / DRAWER_TABS.len() as f32;
+    for (i, name) in DRAWER_TABS.iter().enumerate() {
+        let r = Rect::from_min_size(
+            pos2(rect.left() + tab_w * i as f32, rect.top()),
+            Vec2::new(tab_w, rect.height()),
+        );
+        let resp = ui.interact(r, ui.scope_id().with(("drawer_tab", i)), Sense::click());
+        let on = i == active;
+        let painter = ui.painter();
+        painter.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            *name,
+            FontId::proportional(14.0),
+            if on { DR_RED } else { DR_GRAY },
+        );
+        if on {
+            let bar = Rect::from_center_size(pos2(r.center().x, r.bottom() - 1.0), vec2(30.0, 2.0));
+            painter.rect_filled(bar, CornerRadius::ZERO, DR_RED);
+        }
+        if resp.clicked() {
+            *act = Some(DrawerAct::Tab(i));
+        }
+    }
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, DR_BORDER));
+}
+
+/// 左侧竖排快捷键：选中项白底、红字，右侧压 2px 红条。
+fn drawer_side_item(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let w = ui.available_width().max(40.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            if active { Color32::WHITE } else { DR_SIDE_BG },
+        );
+        painter.hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            Stroke::new(1.0, DR_SIDE_LINE),
+        );
+        if active {
+            let bar = Rect::from_min_max(
+                pos2(rect.right() - 2.0, rect.top()),
+                pos2(rect.right(), rect.bottom()),
+            );
+            painter.rect_filled(bar, CornerRadius::ZERO, DR_RED);
+        }
+        if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(6));
+        }
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(13.0),
+            if active { DR_RED } else { DR_TEXT },
+        );
+    }
+    resp
+}
+
+/// 左侧竖排快捷栏（独立滚动）。
+fn drawer_sidebar(ui: &mut egui::Ui, h: f32, active: usize, act: &mut Option<DrawerAct>) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(70.0, h),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_width(70.0);
+            ui.set_height(h);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .id_salt("drawer_side")
+                .show(ui, |ui| {
+                    ui.set_width(70.0);
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    for (i, label) in DRAWER_SIDEBAR.iter().enumerate() {
+                        if drawer_side_item(ui, label, i == active).clicked() {
+                            *act = Some(DrawerAct::Side(i));
+                        }
+                    }
+                });
+        },
+    );
+}
+
+/// 文字页：属性词 / 生肖 / 玩法，点一下插入。
+fn drawer_text_tab(ui: &mut egui::Ui, act: &mut Option<DrawerAct>) {
+    drawer_section(ui, "属性词 · 生肖分组");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for w in DRAWER_ATTR_WORDS {
+            let tip = crate::settle::attr_zodiac_list(w).map(|zs| zs.join(" "));
+            if drawer_chip(ui, w, tip.as_deref()).clicked() {
+                *act = Some(DrawerAct::Insert(w));
+            }
+        }
+    });
+    ui.add_space(10.0);
+    drawer_section(ui, "属性词 · 大小波色五行");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for w in DRAWER_EXTRA_ATTRS {
+            if drawer_chip(ui, w, None).clicked() {
+                *act = Some(DrawerAct::Insert(w));
+            }
+        }
+    });
+    ui.add_space(10.0);
+    drawer_section(ui, "生肖");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for w in DRAWER_ZODIACS {
+            if drawer_chip(ui, w, None).clicked() {
+                *act = Some(DrawerAct::Insert(w));
+            }
+        }
+    });
+    ui.add_space(10.0);
+    drawer_section(ui, "玩法");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for w in DRAWER_PLAYS {
+            if drawer_chip(ui, w, None).clicked() {
+                *act = Some(DrawerAct::Insert(w));
+            }
+        }
+    });
+}
+
+/// 生肖格：`鼠07` 这种「生肖 + 最小号码」提示。
+fn drawer_zodiac_grid(ui: &mut egui::Ui, act: &mut Option<DrawerAct>) {
+    let gap = 5.0;
+    let avail = ui.available_width();
+    let w = ((avail - gap * 5.0) / 6.0).floor().max(10.0);
+    ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+    for row in 0..2 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for col in 0..6 {
+                let z = DRAWER_ZODIACS[row * 6 + col];
+                let label = match crate::settle::zodiac_first_number(z) {
+                    Some(n) => format!("{z}{n:02}"),
+                    None => z.to_string(),
+                };
+                let resp = drawer_key(
+                    ui,
+                    &label,
+                    Vec2::new(w, 28.0),
+                    DR_TEXT,
+                    DR_CELL_BG,
+                    Stroke::NONE,
+                    CornerRadius::same(2),
+                );
+                if resp.clicked() {
+                    *act = Some(DrawerAct::Insert(z));
+                }
+            }
+        });
+    }
+}
+
+/// 数字页：01-49 号码格 + 生肖 + 波色 + 大小单双 + 尾数 + 五行。
+fn drawer_number_tab(ui: &mut egui::Ui, act: &mut Option<DrawerAct>) {
+    let gap = 4.0;
+    let avail = ui.available_width();
+    let cell = ((avail - gap * 6.0) / 7.0).floor().max(9.0);
+    ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+    for row in 0..7u32 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for col in 0..7u32 {
+                let n = row * 7 + col + 1;
+                if n > 49 {
+                    break;
+                }
+                if drawer_num_key(ui, n, cell, false).clicked() {
+                    *act = Some(DrawerAct::InsertOwned(format!("{n:02}")));
+                }
+            }
+        });
+    }
+    ui.add_space(16.0);
+    drawer_zodiac_grid(ui, act);
+    ui.add_space(16.0);
+    const WAVE: &[(&str, Color32, Color32, Color32)] = &[
+        ("红波", DR_RED, DR_RED_BG, Color32::from_rgb(0xff, 0xcc, 0xc7)),
+        ("红大", DR_RED, DR_RED_BG, Color32::from_rgb(0xff, 0xcc, 0xc7)),
+        ("红小", DR_RED, DR_RED_BG, Color32::from_rgb(0xff, 0xcc, 0xc7)),
+        ("红单", DR_RED, DR_RED_BG, Color32::from_rgb(0xff, 0xcc, 0xc7)),
+        ("红双", DR_RED, DR_RED_BG, Color32::from_rgb(0xff, 0xcc, 0xc7)),
+        ("蓝波", DR_BLUE, DR_BLUE_BG, DR_BLUE_EDGE),
+        ("蓝大", DR_BLUE, DR_BLUE_BG, DR_BLUE_EDGE),
+        ("蓝小", DR_BLUE, DR_BLUE_BG, DR_BLUE_EDGE),
+        ("蓝单", DR_BLUE, DR_BLUE_BG, DR_BLUE_EDGE),
+        ("蓝双", DR_BLUE, DR_BLUE_BG, DR_BLUE_EDGE),
+        ("绿波", DR_GREEN, DR_GREEN_BG, Color32::from_rgb(0xb7, 0xeb, 0x8f)),
+        ("绿大", DR_GREEN, DR_GREEN_BG, Color32::from_rgb(0xb7, 0xeb, 0x8f)),
+        ("绿小", DR_GREEN, DR_GREEN_BG, Color32::from_rgb(0xb7, 0xeb, 0x8f)),
+        ("绿单", DR_GREEN, DR_GREEN_BG, Color32::from_rgb(0xb7, 0xeb, 0x8f)),
+        ("绿双", DR_GREEN, DR_GREEN_BG, Color32::from_rgb(0xb7, 0xeb, 0x8f)),
+    ];
+    drawer_key_grid(ui, WAVE, 5, 28.0, 6.0, act);
+    ui.add_space(16.0);
+    const SIZE: &[(&str, Color32, Color32, Color32)] = &[
+        ("大", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("小", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("单", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("双", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("合大", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("合小", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("合单", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("合双", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+    ];
+    drawer_key_grid(ui, SIZE, 4, 28.0, 6.0, act);
+    ui.add_space(16.0);
+    const TAILS: &[(&str, Color32, Color32, Color32)] = &[
+        ("0尾", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("1尾", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("2尾", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("3尾", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("4尾", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("5尾", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("6尾", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("7尾", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("8尾", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+        ("9尾", DR_TEXT, DR_NEUTRAL_BG, DR_BORDER),
+    ];
+    drawer_key_grid(ui, TAILS, 5, 28.0, 6.0, act);
+    ui.add_space(16.0);
+    const WUXING: &[(&str, Color32, Color32, Color32)] = &[
+        ("金", Color32::WHITE, Color32::from_rgb(0xff, 0xd7, 0x00), Color32::TRANSPARENT),
+        ("木", Color32::WHITE, DR_GREEN, Color32::TRANSPARENT),
+        ("水", Color32::WHITE, DR_BLUE, Color32::TRANSPARENT),
+        ("火", Color32::WHITE, DR_RED, Color32::TRANSPARENT),
+        ("土", Color32::WHITE, Color32::from_rgb(0x8b, 0x45, 0x13), Color32::TRANSPARENT),
+    ];
+    drawer_key_grid(ui, WUXING, 5, 28.0, 6.0, act);
+}
+
+/// 筛选页：点号码多选，再「插入选中」。
+fn drawer_filter_tab(
+    ui: &mut egui::Ui,
+    selected: &std::collections::BTreeSet<u32>,
+    act: &mut Option<DrawerAct>,
+) {
+    ui.label(RichText::new("点号码多选，再插入到原文").size(10.5).color(SUB));
+    ui.add_space(6.0);
+    let gap = 4.0;
+    let avail = ui.available_width();
+    let cell = ((avail - gap * 6.0) / 7.0).floor().max(9.0);
+    ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+    for row in 0..7u32 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for col in 0..7u32 {
+                let n = row * 7 + col + 1;
+                if n > 49 {
+                    break;
+                }
+                if drawer_num_key(ui, n, cell, selected.contains(&n)).clicked() {
+                    *act = Some(DrawerAct::ToggleNumber(n));
+                }
+            }
+        });
+    }
+    ui.add_space(12.0);
+    let text = format!("插入选中（{}）", selected.len());
+    let color = if selected.is_empty() { SUB } else { DR_BLUE };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), if selected.is_empty() { STRIPE } else { DR_BLUE_BG });
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, if selected.is_empty() { BORDER } else { DR_BLUE_EDGE }),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(12.0),
+            color,
+        );
+    }
+    if resp.clicked() && !selected.is_empty() {
+        let joined = selected
+            .iter()
+            .map(|n| format!("{n:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        *act = Some(DrawerAct::InsertOwned(joined));
+    }
+}
+
+/// 底部「清空 / 确定」。
+fn drawer_footer(ui: &mut egui::Ui, act: &mut Option<DrawerAct>) {
+    const H: f32 = 46.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(DRAWER_W, H), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.top(), Stroke::new(1.0, DR_BORDER));
+    let btn_w = (DRAWER_W - 30.0) / 2.0;
+    let btn_h = 26.0;
+    let y = rect.top() + (H - btn_h) / 2.0;
+    let clear_r = Rect::from_min_size(pos2(rect.left() + 10.0, y), Vec2::new(btn_w, btn_h));
+    let ok_r = Rect::from_min_size(pos2(rect.left() + 20.0 + btn_w, y), Vec2::new(btn_w, btn_h));
+    if drawer_flat_button(ui, clear_r, "清空", DR_GRAY, Color32::WHITE, DR_BORDER) {
+        *act = Some(DrawerAct::Clear);
+    }
+    if drawer_flat_button(ui, ok_r, "确定", DR_BLUE, DR_BLUE_BG, DR_BLUE_EDGE) {
+        *act = Some(DrawerAct::Close);
+    }
+}
+
+/// 底部按钮：白底描边 / 浅蓝底，圆角 4。
+fn drawer_flat_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    label: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(("drawer_flat", label)), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(4), bg);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(4), Color32::from_black_alpha(6));
+        }
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(14.0),
+            fg,
+        );
+    }
+    resp.clicked()
+}
+
+/// 速查抽屉的分组标题。
+fn drawer_section(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(text).size(10.5).strong().color(SUB));
+    ui.add_space(3.0);
+}
+
+/// 速查抽屉里的小按钮：点一下把词插入原文；`tip` 是悬停说明（生肖列表）。
+fn drawer_chip(ui: &mut egui::Ui, text: &str, tip: Option<&str>) -> egui::Response {
+    const H: f32 = 22.0;
+    let fs = (H * 0.4).clamp(9.0, 12.0);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(fs), DR_TEXT)
+        .size()
+        .x;
+    let resp = drawer_key(
+        ui,
+        text,
+        Vec2::new(text_w + 12.0, H),
+        DR_TEXT,
+        DR_NEUTRAL_BG,
+        Stroke::new(1.0, DR_BORDER),
+        CornerRadius::same(2),
+    );
+    match tip {
+        Some(t) => resp.on_hover_text(t),
+        None => resp,
+    }
 }
 
 /// 成员索引条目：色点 + 名称；选中时铺绿底并在左侧压一条书签线。
@@ -15601,6 +16916,19 @@ fn reconcile_bettor_card(ui: &mut egui::Ui, b: &reconcile::BettorDiff) {
                         .color(BILL_TEXT),
                 );
                 reconcile_batch_table(ui, &format!("rc_batch_{}", b.name), &b.batches);
+                let marked = b.batches.iter().any(|r| {
+                    r.local_mark != reconcile::BatchMark::None
+                        || r.remote_mark != reconcile::BatchMark::None
+                });
+                if marked {
+                    ui.label(
+                        RichText::new(
+                            "总输赢不一致，已按金额再配一次：绿色 = 对方有相同金额的批次，红色 = 没有相同金额。",
+                        )
+                        .size(10.0)
+                        .color(MUTED),
+                    );
+                }
             }
             match b.status {
                 Status::LocalOnly => {
@@ -15620,6 +16948,15 @@ fn reconcile_bettor_card(ui: &mut egui::Ui, b: &reconcile::BettorDiff) {
                 _ => {}
             }
         });
+}
+
+/// 逐批差异表格里单元格的颜色：第二轮配上绿、没配上红，其余常规色。
+fn batch_mark_color(mark: reconcile::BatchMark) -> Color32 {
+    match mark {
+        reconcile::BatchMark::Match => MONEY_GREEN,
+        reconcile::BatchMark::Miss => MONEY_RED,
+        reconcile::BatchMark::None => BILL_TEXT,
+    }
 }
 
 /// 「逐批差异」带线表格：外框 + 列线 + 行线，比裸 Grid 更容易对齐阅读。
@@ -15647,8 +16984,8 @@ fn reconcile_batch_table(ui: &mut egui::Ui, id: &str, rows: &[reconcile::BatchRo
             ui.end_row();
             for row in rows {
                 cell(ui, &row.no.to_string(), CELL_NO);
-                cell(ui, &row.local, BILL_TEXT);
-                cell(ui, &row.remote, BILL_TEXT);
+                cell(ui, &row.local, batch_mark_color(row.local_mark));
+                cell(ui, &row.remote, batch_mark_color(row.remote_mark));
                 ui.end_row();
             }
         });
@@ -15975,13 +17312,14 @@ fn xm_modal(
                     // 不让窗口把整个界面撑出屏幕。
                     // 固定高度的弹窗里，正文用剩下的全部高度；否则按屏幕比例限高。
                     let max_h = if fixed_height.is_some() {
-                        ui.available_height()
+                        ui.available_height().max(0.0)
                     } else {
                         ui.ctx().content_rect().height() * body_ratio
                     };
                     egui::ScrollArea::vertical()
                         .max_height(max_h)
-                        .auto_shrink([false, true])
+                        // 固定高度的弹窗里正文撑满剩余高度：没有记录时窗口也不缩。
+                        .auto_shrink([false, fixed_height.is_none()])
                         .show(ui, |ui| body(ui));
                 });
         });
@@ -17407,6 +18745,25 @@ fn revoke_key_of(row: &MsgRow) -> crate::revoked::RevokeKey {
     (row.sort, row.chat.clone(), row.sender.clone())
 }
 
+/// 这条消息是不是「已撤回」记录里的那一条。
+///
+/// 撤回 key 只有 `(sort, 会话, 发送人)`：`sort_seq` 为 0 的库按秒存 `sort`，
+/// 同一秒同一发送人的多条消息会撞 key。只按 key 过滤会把还留在微信里的同秒
+/// 消息一起隐藏，所以再比正文和类型。
+fn revoked_is_row(rec: &crate::revoked::RevokedRow, row: &MsgRow) -> bool {
+    rec.content == row.content && rec.kind == row.kind
+}
+
+/// 一条消息在「已删除」名单里的身份：(sort, 会话, 发送人, local_id)。
+fn deleted_key_of(row: &MsgRow) -> crate::deleted::DeletedKey {
+    (
+        row.sort,
+        row.chat.clone(),
+        row.sender.clone(),
+        row.local_id,
+    )
+}
+
 /// 一批消息里可以作为撤回目标的候选：撤回提示自身除外；**已撤回的原消息
 /// 仍然保留**。重新导入时原消息会被过滤掉不再显示，但撤回提示仍要能在
 /// 候选池里找到它，否则会退而匹配更早的同发送人消息，误记成新的「已撤回」。
@@ -17434,8 +18791,8 @@ fn revoked_candidates(
             content: r.content.clone(),
             time: r.time.clone(),
             sort: r.sort,
-            // 已撤回记录只用于匹配，不参与编辑；local_id 不落盘，按 0 处理。
-            local_id: 0,
+            // 1 版记录没存 local_id（0），只用于匹配；不参与编辑。
+            local_id: r.local_id,
             chat: r.chat.clone(),
             sender: r.sender.clone(),
             link_url: None,
@@ -17503,15 +18860,15 @@ fn revoke_sender_matches(
 /// 原消息，不能留在未撤回列表里。
 ///
 /// - 撤回提示带原消息 id（`revoke_target`）时：在旧消息 + 本批里精确找，找不到就
-///   放弃，绝不猜。同一会话同一 sort 有多条时（同毫秒消息），再用撤回人筛一次，
-///   避免把别的消息当成撤回目标。
-/// - 没有 id 时：先按微信回填提示的确定性线索匹配——**同会话、sort 相同、发送人
-///   对得上**。微信把撤回提示放在原消息的位置，提示和原消息共用同一个 sort；
-///   原消息可能在本批（首次导入），也可能在旧消息里（监控）。
-/// - 同 sort 命不中时，才退回「只在旧消息里按发送人取最近一条」。本批里其他
-///   sort 的消息不能当候选——原消息被撤回后聊天框里已经看不到它，本批里还留着
-///   的上一条是另一条正常消息（真实误判案例见
-///   `revoke_without_id_does_not_guess_from_current_batch`）。
+///   放弃，绝不猜。同一会话同一 sort 有多条时（同毫秒消息），再用撤回人筛一次；
+///   筛完仍有多条就不动（分不清是哪一条）。
+/// - 没有 id 时：只认**同会话、sort 相同、发送人**这一确定性线索。微信把撤回提示
+///   放在原消息的位置，提示和原消息共用同一个 sort；原消息可能在本批（首次导入），
+///   也可能在旧消息里（监控）。
+/// - 同 sort 命不中也**不再退而取「最近一条」**：被撤回的原消息在库里已经变成撤回
+///   提示，留在库里的上一条其实是另一条正常消息，猜它必然误删（真实误判案例见
+///   `revoke_without_id_does_not_guess_from_current_batch`）。宁可漏标，也不把还
+///   能在微信里看到的注单记成已撤回。
 fn find_revoke_target(
     revoke: &MsgRow,
     orders: &[MsgRow],
@@ -17531,38 +18888,28 @@ fn find_revoke_target(
         let hits: Vec<&MsgRow> = orders
             .iter()
             .chain(batch.iter())
-            .filter(|m| {
-                m.chat == revoke.chat && m.sort == target_sort && m.kind != "撤回"
-            })
+            .filter(|m| m.chat == revoke.chat && m.sort == target_sort && m.kind != "撤回")
             .collect();
-        // 正常只有一条；万一同一毫秒有多条，按撤回人再筛，筛不出来才退回第一条。
-        for m in &hits {
-            if revoke_sender_matches(revoke, m, self_wxid, name_to_usr) {
-                return Some((*m).clone());
-            }
-        }
-        return hits.first().map(|m| (*m).clone());
+        let by_sender: Vec<&MsgRow> = hits
+            .iter()
+            .copied()
+            .filter(|m| revoke_sender_matches(revoke, m, self_wxid, name_to_usr))
+            .collect();
+        return match (by_sender.as_slice(), hits.as_slice()) {
+            // 撤回人对得上且只有一条：就是它。
+            ([only], _) => Some((*only).clone()),
+            // 撤回人对不上但同 sort 只有一条：仍然算它（昵称映射可能缺失）。
+            ([], [only]) => Some((*only).clone()),
+            // 同 sort 多条又分不清是哪一条：不动，避免误删。
+            _ => None,
+        };
     }
     // 没有 id：微信把提示回填到原消息的位置时，提示与原消息 sort 相同。
     // 这是没有 id 时唯一确定性的对应关系，旧消息和本批都要查——首次导入时
     // 原消息只在本批里，漏掉它就会把聊天框里已经看不到的注单留在未撤回。
+    let mut found: Option<&MsgRow> = None;
     for m in orders.iter().chain(batch.iter()) {
         if m.chat != revoke.chat || m.sort != revoke.sort {
-            continue;
-        }
-        if matches!(m.kind.as_str(), "撤回" | "系统") {
-            continue;
-        }
-        if revoke_sender_matches(revoke, m, self_wxid, name_to_usr) {
-            return Some(m.clone());
-        }
-    }
-    let mut best: Option<&MsgRow> = None;
-    // 同 sort 没命中时只查旧消息：本批里其他 sort 的「上一条」不是被撤回的那条
-    // （聊天框里它已经被撤回，库里剩下的上一条是另一条正常消息）。
-    for m in orders {
-        // 允许 sort 相同：撤回提示可能就放在原消息的位置上。
-        if m.chat != revoke.chat || m.sort > revoke.sort {
             continue;
         }
         if matches!(m.kind.as_str(), "撤回" | "系统") {
@@ -17571,11 +18918,13 @@ fn find_revoke_target(
         if !revoke_sender_matches(revoke, m, self_wxid, name_to_usr) {
             continue;
         }
-        if best.is_none_or(|b| m.sort > b.sort) {
-            best = Some(m);
+        // 同 sort 命中多条（sort_seq 为 0 的库按秒存 sort）却分不清时不动。
+        if found.is_some() {
+            return None;
         }
+        found = Some(m);
     }
-    best.cloned()
+    found.cloned()
 }
 
 /// 在一组消息里找「被引用消息」。

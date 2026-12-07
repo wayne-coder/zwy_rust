@@ -780,6 +780,9 @@ pub fn dup_body(xm: &mut XmDeduct, draw_sets: &[HashSet<String>; 3], ui: &mut eg
         let dup_color = if dup_count > 0 { AMBER } else { TEXT };
         stat_chip(ui, "重复组", &format!("{dup_count} 组"), dup_color);
         stat_chip(ui, "总投注额", &xm_num(total), TEXT);
+        if let Some(hint) = &xm.dup_hint {
+            ui.label(RichText::new(hint).size(10.5).color(GREEN));
+        }
     });
     ui.add_space(4.0);
 
@@ -793,9 +796,11 @@ pub fn dup_body(xm: &mut XmDeduct, draw_sets: &[HashSet<String>; 3], ui: &mut eg
     }
 
     // 有线表格：表头 + 每组一行（可点开看录入明细），行列都画线。
+    // 弹窗高度固定，表格吃到剩下的全部高度。
+    let table_h = ui.available_height().max(160.0);
     egui::ScrollArea::vertical()
         .id_salt("dup_table_scroll")
-        .max_height(600.0)
+        .max_height(table_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -877,6 +882,23 @@ pub fn dup_body(xm: &mut XmDeduct, draw_sets: &[HashSet<String>; 3], ui: &mut eg
                             ..Default::default()
                         },
                     );
+                } else {
+                    // 不能展开的行没有明细可看，把「各多少」直接标在表达式后面。
+                    if let Some(&ei) = group.entries.first() {
+                        let entry = &xm.dup_entries[ei];
+                        let d = deducted[gi].get(&ei).copied().unwrap_or(0.0);
+                        let combos = entry.combo_count().max(1) as f64;
+                        let per = if d > 0.0 { entry.per - d / combos } else { entry.per };
+                        job.append(
+                            &format!("   各{}", xm_num(per)),
+                            0.0,
+                            TextFormat {
+                                font_id: FontId::proportional(9.5),
+                                color: MUTED,
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
                 let galley = p.layout_job(job);
                 let pc = cols.cell_clip(&p, rect, cols.x1 + 5.0, cols.x2 - 4.0);
@@ -902,9 +924,49 @@ pub fn dup_body(xm: &mut XmDeduct, draw_sets: &[HashSet<String>; 3], ui: &mut eg
                     if reduced { AMBER } else { TEXT },
                 );
 
+                // 复制：展开时把展开行里的子表达式全部复制，没展开就复制主行。
+                let copy_rect = egui::Rect::from_min_max(
+                    egui::pos2(cols.x4 + 4.0, cy - 9.0),
+                    egui::pos2(cols.x5 - 4.0, cy + 9.0),
+                );
+                if dup_copy_button(
+                    ui,
+                    egui::Id::unique(("dup_copy", region, gi)),
+                    copy_rect,
+                ) {
+                    let mut lines: Vec<String> = Vec::new();
+                    if expanded && expandable {
+                        for &ei in &group.entries {
+                            let e = &xm.dup_entries[ei];
+                            lines.push(dup_copy_line(
+                                e,
+                                deducted[gi].get(&ei).copied().unwrap_or(0.0),
+                            ));
+                        }
+                    } else if let Some(ei) = group
+                        .entries
+                        .iter()
+                        .copied()
+                        .find(|&ei| xm.dup_entries[ei].expr == group.key)
+                        .or_else(|| group.entries.first().copied())
+                    {
+                        let e = &xm.dup_entries[ei];
+                        lines.push(dup_copy_line(
+                            e,
+                            deducted[gi].get(&ei).copied().unwrap_or(0.0),
+                        ));
+                    }
+                    if !lines.is_empty() {
+                        ui.ctx().copy_text(lines.join("\n"));
+                        xm.dup_hint = Some(format!("已复制第 {} 行（{} 条）", gi + 1, lines.len()));
+                    }
+                }
+
                 if expandable {
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
+                    // 点在「复制」列上不算展开 / 收起。
+                    let on_copy = resp.interact_pointer_pos().is_some_and(|p| p.x >= cols.x4);
+                    if resp.clicked() && !on_copy {
                         if expanded {
                             xm.dup_expanded.remove(&(region, gi));
                         } else {
@@ -920,23 +982,26 @@ pub fn dup_body(xm: &mut XmDeduct, draw_sets: &[HashSet<String>; 3], ui: &mut eg
         });
 }
 
-/// 查重表格的列边界：左缘 / # 后 / 表达式后 / 次数后 / 右缘。
+/// 查重表格的列边界：左缘 / # 后 / 表达式后 / 次数后 / 金额后 / 复制列后 / 右缘。
 struct DupCols {
     x0: f32,
     x1: f32,
     x2: f32,
     x3: f32,
     x4: f32,
+    x5: f32,
 }
 
 impl DupCols {
     fn new(ui: &egui::Ui) -> Self {
         let x0 = ui.cursor().min.x;
-        let x4 = x0 + ui.available_width();
-        let x1 = x0 + 38.0;
+        let x5 = x0 + ui.available_width();
+        // 最右边留 34 给「复制」按钮。
+        let x4 = x5 - 34.0;
         let x3 = x4 - 86.0;
         let x2 = x3 - 80.0;
-        Self { x0, x1, x2, x3, x4 }
+        let x1 = x0 + 38.0;
+        Self { x0, x1, x2, x3, x4, x5 }
     }
 
     /// 分配一行并画底色与列线；返回响应、裁剪到这一行的画笔、行矩形。
@@ -947,10 +1012,10 @@ impl DupCols {
         bg: Color32,
         sense: egui::Sense,
     ) -> (egui::Response, egui::Painter, egui::Rect) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(self.x4 - self.x0, h), sense);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(self.x5 - self.x0, h), sense);
         let p = ui.painter().with_clip_rect(rect);
         p.rect_filled(rect, CornerRadius::ZERO, bg);
-        for x in [self.x0, self.x1, self.x2, self.x3, self.x4] {
+        for x in [self.x0, self.x1, self.x2, self.x3, self.x4, self.x5] {
             p.vline(x, rect.y_range(), Stroke::new(1.0, BORDER));
         }
         p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER));
@@ -974,6 +1039,7 @@ fn dup_table_header(ui: &mut egui::Ui, cols: &DupCols) {
         (cols.x1 + 5.0, "数字表达式"),
         (cols.x2 + 5.0, "录入次数"),
         (cols.x3 + 5.0, "总投注额"),
+        (cols.x4 + 5.0, "复制"),
     ] {
         let align = if t == "#" {
             Align2::CENTER_CENTER
@@ -1048,6 +1114,59 @@ fn dup_table_members(
 }
 
 const LINE_PREVIEW_MAX: usize = 3;
+
+/// 复制到剪贴板的地区简称：澳 / 港 / 老。
+const DUP_REGION_SHORT: [&str; 3] = ["澳", "港", "老"];
+
+/// 复制用的一行：`澳 三中三 01.02.03.04.05.06 各10`。
+fn dup_copy_line(entry: &DupEntry, deducted: f64) -> String {
+    let combos = entry.combo_count().max(1) as f64;
+    let per = if deducted > 0.0 {
+        entry.per - deducted / combos
+    } else {
+        entry.per
+    };
+    let nums = entry
+        .numbers
+        .iter()
+        .map(|n| format!("{n:02}"))
+        .collect::<Vec<_>>()
+        .join(".");
+    format!(
+        "{} 三中三 {} 各{}",
+        DUP_REGION_SHORT[entry.region.min(2)],
+        nums,
+        xm_num(per)
+    )
+}
+
+/// 表格里的「复制」小按钮。
+fn dup_copy_button(ui: &mut egui::Ui, id: egui::Id, rect: egui::Rect) -> bool {
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let p = ui.painter();
+        p.rect_filled(
+            rect,
+            CornerRadius::same(4),
+            if hovered { SUBTOTAL_BG } else { CARD },
+        );
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, if hovered { GREEN } else { BORDER }),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "复制",
+            FontId::proportional(9.5),
+            if hovered { GREEN } else { SUB },
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
 
 /// 「减额记录」弹窗：每笔一张卡片，可多选撤回。明细超过 3 行时折起来。
 pub fn log_body(xm: &mut XmDeduct, ui: &mut egui::Ui) {
