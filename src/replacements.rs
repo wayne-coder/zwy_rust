@@ -161,15 +161,20 @@ mod tests {
     #[test]
     fn default_rules_are_embedded() {
         let rules = default_rules();
-        assert!(rules.contains(&("X".to_string(), "拖".to_string())));
         assert!(rules.contains(&("复试".to_string(), "复式".to_string())));
         assert!(rules.contains(&("三三".to_string(), "三中三".to_string())));
-        // 当前配置里带 emoji 的写法，以及更多拖 / 乘号写法。
+        // 当前配置里带 emoji 的写法。
         assert!(rules.contains(&("三🀄️三".to_string(), "三中三".to_string())));
         assert!(rules.contains(&("二🀄️二".to_string(), "二中二".to_string())));
-        assert!(rules.contains(&("×".to_string(), "拖".to_string())));
         // 当前配置里的补充规则。
         assert!(rules.contains(&("特码碰".to_string(), "特碰".to_string())));
         assert!(rules.contains(&("三中二中二".to_string(), "三中三二中二".to_string())));
+        // 乘法分隔符（拖 / 乘号等）已移到关键词设置，不再走替换词。
+        for word in ["t", "X", "x", "Ⅹ", "×", "✕", "✖", "托"] {
+            assert!(
+                !rules.iter().any(|(from, to)| to == "拖" && from == word),
+                "{word} 不应再作为替换词"
+            );
+        }
     }
 }

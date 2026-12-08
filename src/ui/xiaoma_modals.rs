@@ -1352,12 +1352,122 @@ fn amount_text(amount: f64) -> String {
     }
 }
 
+/// 「预警规则」弹窗：类型页签 + 两个上限 + 规则列表（可逐条删除）。
+pub fn alert_body(
+    xm: &mut XmDeduct,
+    store: &mut crate::xiaoma_alerts::Store,
+    ui: &mut egui::Ui,
+) {
+    ui.horizontal(|ui| {
+        for (i, name) in crate::xiaoma_alerts::PLAYS.iter().enumerate() {
+            if risk_region_tab_button(ui, name, xm.alert_tab == i) {
+                xm.alert_tab = i;
+                xm.alert_hint = None;
+            }
+        }
+    });
+    let play = crate::xiaoma_alerts::PLAYS[xm.alert_tab];
+    ui.add_space(6.0);
+    let mut add = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("号码数量 ≥").size(12.0).color(SUB));
+        let mut resp = ui.add(
+            egui::TextEdit::singleline(&mut xm.alert_numbers)
+                .desired_width(56.0)
+                .hint_text("8"),
+        );
+        super::text_edit_context_menu(ui.ctx(), resp.id, &mut xm.alert_numbers, &mut resp);
+        ui.add_space(6.0);
+        ui.label(RichText::new("每组金额 >").size(12.0).color(SUB));
+        let mut resp = ui.add(
+            egui::TextEdit::singleline(&mut xm.alert_per)
+                .desired_width(56.0)
+                .hint_text("5"),
+        );
+        super::text_edit_context_menu(ui.ctx(), resp.id, &mut xm.alert_per, &mut resp);
+        ui.add_space(6.0);
+        add = xm_btn(ui, "新增规则", true);
+    });
+    if add {
+        let numbers = xm.alert_numbers.trim().parse::<u32>().ok();
+        let per = xm.alert_per.trim().parse::<f64>().ok();
+        match (numbers, per) {
+            (Some(n), Some(p)) if n > 0 && p > 0.0 => {
+                store.rules.push(crate::xiaoma_alerts::AlertRule {
+                    play: play.to_string(),
+                    max_numbers: n,
+                    max_per: p,
+                });
+                store.save();
+                xm.alert_hint = Some(format!(
+                    "已新增：{play} 号码数量 ≥ {n} 且每组金额 > {}",
+                    xm_num(p)
+                ));
+            }
+            _ => xm.alert_hint = Some("请填写大于 0 的号码数量和每组金额".to_string()),
+        }
+    }
+    if let Some(hint) = &xm.alert_hint {
+        ui.label(RichText::new(hint).size(11.5).color(MUTED));
+    }
+    ui.add_space(6.0);
+    ui.separator();
+
+    let count = store.rules_of(play);
+    ui.label(
+        RichText::new(format!("{play} 的规则（{count} 条）"))
+            .size(12.0)
+            .strong()
+            .color(TEXT),
+    );
+    ui.add_space(4.0);
+    if count == 0 {
+        ui.label(
+            RichText::new("还没有规则；新增后，超限的注单会在「注单消息」里显示「预警」。")
+                .size(11.5)
+                .color(MUTED),
+        );
+        return;
+    }
+    let mut remove: Option<usize> = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height((ui.available_height() - 4.0).max(120.0))
+        .show(ui, |ui| {
+            for (i, rule) in store.rules.iter().enumerate() {
+                if rule.play != play {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "号码数量 ≥ {} 且每组金额 > {}",
+                            rule.max_numbers,
+                            xm_num(rule.max_per)
+                        ))
+                        .size(12.0)
+                        .color(TEXT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if xm_btn(ui, "删除", true) {
+                            remove = Some(i);
+                        }
+                    });
+                });
+            }
+        });
+    if let Some(i) = remove {
+        store.rules.remove(i);
+        store.save();
+        xm.alert_hint = Some("已删除 1 条规则".to_string());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::xiaoma_offsets::{row_key, LogEntry, Store};
     use egui_kittest::{kittest::Queryable, Harness};
-
     fn log_state() -> XmDeduct {
         let mut xm = XmDeduct::default();
         xm.store = Store {

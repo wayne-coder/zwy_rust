@@ -1,3 +1,4 @@
 wxv-draws	1
-draw	macau	28,1,43,31,42,10,4
-draw	oldMacau	5,42,12,17,25,44,33
+draw	macau	14,9,28,5,10,6,12
+draw	hongkong	8,34,43,5,11,35,21
+draw	oldMacau	25,41,23,26,11,9,28

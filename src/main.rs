@@ -27,6 +27,7 @@ mod oxr_ocr;
 mod paddle_ocr;
 mod prefs;
 mod reconcile;
+mod xiaoma_alerts;
 mod reference;
 mod replacements;
 mod revoked;

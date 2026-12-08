@@ -282,7 +282,7 @@ impl KeywordSettings {
         put(Field::OldMacau, &["老澳门", "老澳", "老门", "老"]);
         put(Field::BothSides, &["两边"]);
         put(Field::ThreeSides, &["三边"]);
-        put(Field::Multiplication, &["拖", "碰", "t", "T"]);
+        put(Field::Multiplication, &["拖", "碰", "t", "T", "×", "✕", "✖", "Ⅹ", "X", "x", "托"]);
         put(Field::Range, &["至", "到"]);
         put(Field::Intersection, &["v", "V"]);
         // 行尾忽略词默认没有：需要用户自己配置，避免误删正常内容。

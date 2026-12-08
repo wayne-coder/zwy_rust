@@ -166,6 +166,9 @@ fn collect(
     // 会话也参与去重：同一成员在不同群聊里的消息必须各自保留。
     let mut seen: HashSet<(i64, String, String, String, i64)> = HashSet::new();
     let mut warnings: Vec<String> = Vec::new();
+    // 本次读取的范围与被成员过滤丢掉的消息：写到 `XZG_Data\import_read.txt`，
+    // 用来区分「软件压根没读到」（时段 / 会话选错）和「读到了但被过滤」。
+    let mut member_skipped: Vec<String> = Vec::new();
     let mut max_sort = since_sort.unwrap_or(req.start_ts.saturating_mul(1000));
     // 撤回提示的独立扫描窗口（不受增量 sort 水位 / 时段结束限制）。
     let (notice_from, notice_to) =
@@ -231,6 +234,13 @@ fn collect(
                     // 撤回提示要参与「找到被撤回原消息」，即使它的发送人为空 /
                     // 不在所选成员里也要放进来；它不会进注单列表。
                     if row.kind != "撤回" && !f.contains(&row.sender) {
+                        member_skipped.push(format!(
+                            "{} | {} | {} | {}",
+                            row.time,
+                            row.nick,
+                            row.kind,
+                            row.content.replace('\n', " ")
+                        ));
                         continue;
                     }
                 }
@@ -286,6 +296,26 @@ fn collect(
     }
 
     rows.sort_by_key(|r| r.sort);
+    // 读取范围诊断：时段（本地时间）、读到的条数、被成员勾选过滤掉的条数。
+    let fmt_ts = |ts: i64| {
+        Local
+            .timestamp_opt(ts, 0)
+            .single()
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|| ts.to_string())
+    };
+    let mut report = format!(
+        "读取时段：{} ~ {}\n读到消息：{} 条\n被成员勾选过滤：{} 条\n\n时间 | 发送人 | 类型 | 正文\n",
+        fmt_ts(req.start_ts),
+        fmt_ts(req.end_ts),
+        rows.len(),
+        member_skipped.len()
+    );
+    for line in &member_skipped {
+        report.push_str(line);
+        report.push('\n');
+    }
+    crate::app_data::save_text(&crate::app_data::path("import_read.txt"), &report);
     Ok(Collected {
         rows,
         max_sort,

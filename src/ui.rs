@@ -67,6 +67,11 @@ const INFO_CHIP_AMOUNT: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
 const RED: Color32 = Color32::from_rgb(0xC0, 0x39, 0x2B);
 const ORANGE: Color32 = Color32::from_rgb(0xC8, 0x6A, 0x00);
 const ORANGE_BG: Color32 = Color32::from_rgb(0xFF, 0xF6, 0xEC);
+// 预警：紫色（文字 / 竖线 / 整行底色）。
+const PURPLE: Color32 = Color32::from_rgb(0x6D, 0x28, 0xD9);
+const PURPLE_BG: Color32 = Color32::from_rgb(0xF3, 0xEC, 0xFF);
+const PURPLE_HOVER: Color32 = Color32::from_rgb(0xEA, 0xDF, 0xFF);
+const PURPLE_SELECTED: Color32 = Color32::from_rgb(0xDD, 0xCC, 0xFB);
 const RED_BG: Color32 = Color32::from_rgb(0xFF, 0xF1, 0xF0);
 const RED_HOVER: Color32 = Color32::from_rgb(0xFF, 0xE4, 0xE1);
 const BLUE_FG: Color32 = Color32::from_rgb(0x2C, 0x6C, 0xB8);
@@ -323,6 +328,12 @@ struct XmDeduct {
     log_hint: Option<String>,
     /// 「清空减额记录」的二次确认
     log_confirm_clear: bool,
+    /// 「预警规则」弹窗：类型页签（下标见 `xiaoma_alerts::PLAYS`）与两个上限输入。
+    alert_open: bool,
+    alert_tab: usize,
+    alert_numbers: String,
+    alert_per: String,
+    alert_hint: Option<String>,
 }
 
 /// 「风险」页面的五个页签。
@@ -386,8 +397,8 @@ enum OrderStatus {
     Success,
     Doubtful,
     Failed,
-    /// 踩中信息码：状态显示「信息」，整行黄色。
-    Info,
+    /// 命中小码「预警规则」：状态显示「预警」，整行紫色。
+    Warn,
 }
 
 fn order_status(conv: Option<&ConvertOutput>) -> OrderStatus {
@@ -678,6 +689,8 @@ pub struct ViewerApp {
     risk_prob_open: bool,
     /// 小码减额：减额表与查重 / 减额 / 减额记录弹窗
     xm: XmDeduct,
+    /// 小码「预警规则」：命中后注单消息的状态显示「预警」。
+    alerts: crate::xiaoma_alerts::Store,
     /// 连肖子页签规格（2/3/4/5），默认二连肖
     risk_lian_size: usize,
     /// 连肖每一栏各自的页码（1 起）
@@ -993,6 +1006,7 @@ impl ViewerApp {
                 store: crate::xiaoma_offsets::Store::load(),
                 ..Default::default()
             },
+            alerts: crate::xiaoma_alerts::Store::load(),
             risk_lian_size: 2,
             risk_lian_pages: [1, 1, 1],
             risk_panel_desc: [false, false, false],
@@ -1408,6 +1422,9 @@ impl ViewerApp {
     ) {
         let filter = self.reference_filter.clone();
         let mut new_reference = false;
+        // 本次导入被丢掉的消息（及原因），写到 `XZG_Data\import_skipped.txt`。
+        // 「微信里有、软件里没有」时先看这个文件，能区分是过滤掉了还是压根没读到。
+        let mut skipped: Vec<String> = Vec::new();
         // 保存过编辑内容的，用编辑后的文本覆盖微信原文；撤回提示也按编辑后的
         // 文本识别。先统一处理，再建立撤回匹配候选池。
         let mut rows = rows;
@@ -1469,6 +1486,7 @@ impl ViewerApp {
             // 撤回提示不进任何列表：先找出被撤回的原消息并记入「已撤回」，
             // 同时把它从当前注单列表里移除。
             if r.kind == "撤回" {
+                skipped.push(skip_line(&r, "撤回提示本身"));
                 self.handle_revoke(
                     &r,
                     &prior_candidates,
@@ -1485,11 +1503,13 @@ impl ViewerApp {
                 .get(&revoke_key_of(&r))
                 .is_some_and(|rec| revoked_is_row(rec, &r))
             {
+                skipped.push(skip_line(&r, "在已撤回名单里"));
                 continue;
             }
             // 已删除名单里的注单：清空注单后再导入也不会重新出现在「未撤回」，
             // 只有右键「已删除」页签里的记录并「还原」才会回来。
             if self.deleted.contains_key(&deleted_key_of(&r)) {
+                skipped.push(skip_line(&r, "在已删除名单里"));
                 continue;
             }
             // 引用不参与注单转换，进「引用列表」独立窗口；优先于下面的占位过滤：
@@ -1505,19 +1525,24 @@ impl ViewerApp {
                 if self.reference_keys.insert(key) {
                     self.references.push(r);
                     new_reference = true;
+                } else {
+                    skipped.push(skip_line(&r, "引用已在列表里"));
                 }
                 continue;
             }
             // 可配置的占位消息（默认「1」「2」）直接丢弃，哪个列表都不进。
             if filter.is_ignored(&r.content) {
+                skipped.push(skip_line(&r, "占位消息过滤"));
                 continue;
             }
             // 表情 / 语音消息只有占位文字，没有可投注内容：导入时直接丢弃。
             if is_media_placeholder(&r.content) {
+                skipped.push(skip_line(&r, "表情 / 语音占位"));
                 continue;
             }
             // 普通链接同样不进注单列表；引用列表只展示「引用」类型。
             if r.kind == "链接" {
+                skipped.push(skip_line(&r, "链接不进注单列表"));
                 continue;
             }
             // 带上会话 username：同一成员在不同群聊里的消息必须各自保留。
@@ -1551,6 +1576,14 @@ impl ViewerApp {
         }
         self.orders.sort_by_key(order_sort_key);
         self.references.sort_by_key(|r| r.sort);
+        if !skipped.is_empty() {
+            let mut text = String::from("时间 | 发送人 | 类型 | 原因 | 正文\n");
+            for line in &skipped {
+                text.push_str(line);
+                text.push('\n');
+            }
+            crate::app_data::save_text(&crate::app_data::path("import_skipped.txt"), &text);
+        }
         if new_reference {
             // 每来一条新引用都弹到最前，并让列表回到最新一条。
             self.reference_open = true;
@@ -2884,7 +2917,7 @@ impl ViewerApp {
                 window_header_cursor(ui);
                 ui.label(
                     RichText::new(
-                        "把信息码粘到左边；注单踩中后会在消息列表标黄，并列出命中的组合和金额。",
+                        "把信息码粘到左边；注单踩中后行内会标出命中的信息码，并列出命中的组合和金额。",
                     )
                     .size(11.5)
                     .color(SUB),
@@ -5672,6 +5705,7 @@ impl ViewerApp {
         if self.xm.dup_open
             || self.xm.deduct_open
             || self.xm.log_open
+            || self.xm.alert_open
             || self.xm.merge_open.is_some()
         {
             let base = crate::risk::xiaoma(
@@ -6230,6 +6264,22 @@ impl ViewerApp {
             );
             if close {
                 self.xm.log_open = false;
+            }
+        }
+        if self.xm.alert_open {
+            let (xm, alerts) = (&mut self.xm, &mut self.alerts);
+            let close = xm_modal(
+                ctx,
+                "xm_alert",
+                "预警规则",
+                "号码数量不少于设定值、且每组金额超过设定值时，注单消息的状态显示「预警」（橙色）",
+                560.0,
+                None,
+                0.9,
+                |ui| xiaoma_modals::alert_body(xm, alerts, ui),
+            );
+            if close {
+                self.xm.alert_open = false;
             }
         }
     }
@@ -6906,6 +6956,15 @@ impl ViewerApp {
                     self.xm.dup_groups = groups;
                     self.xm.dup_expanded.clear();
                     self.xm.dup_open = true;
+                }
+                if secondary_small_button(ui, "预警规则")
+                    .on_hover_text(
+                        "号码数量 / 每组金额超限的注单，在「注单消息」里显示「预警」（橙色）",
+                    )
+                    .clicked()
+                {
+                    self.xm.alert_open = true;
+                    self.xm.alert_hint = None;
                 }
                 if secondary_small_button(ui, "减额记录").clicked() {
                     self.xm.log_open = true;
@@ -8660,6 +8719,11 @@ impl ViewerApp {
             Some(conv) => order_status(Some(conv)),
             None => OrderStatus::Failed,
         };
+        // 小码「预警规则」：号码数量够多、每组金额又超过上限。
+        let warned = self
+            .auto_converted
+            .get(&ekey)
+            .is_some_and(|conv| self.alerts.triggered(conv));
         let info = if allow_info && !self.info_code_keys.is_empty() {
             let conv_owned = self.auto_converted.get(&ekey).cloned();
             conv_owned
@@ -8668,8 +8732,8 @@ impl ViewerApp {
         } else {
             None
         };
-        let status = if info.is_some() {
-            OrderStatus::Info
+        let status = if warned {
+            OrderStatus::Warn
         } else {
             status
         };
@@ -12822,6 +12886,18 @@ fn is_media_placeholder(content: &str) -> bool {
     matches!(content.trim(), "[表情]" | "[语音]")
 }
 
+/// 「导入时被丢掉的消息」日志里的一行（写进 `XZG_Data\import_skipped.txt`）。
+fn skip_line(row: &MsgRow, reason: &str) -> String {
+    format!(
+        "{} | {} | {} | {} | {}",
+        row.time,
+        row.nick,
+        row.kind,
+        reason,
+        row.content.replace('\n', " ")
+    )
+}
+
 /// 读取旧的本地编辑 / 时间 / 取消存疑记录时，先按带 local_id 的精确 key，
 /// 再退回旧版（local_id = 0）的 key。旧文件无法区分同一秒的多条消息，
 /// 但至少不会让新保存的记录失效。
@@ -15663,9 +15739,9 @@ fn msg_row(
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
     let is_image = r.kind == "图片";
-    let is_info = !is_image && matches!(status, OrderStatus::Info);
+    let is_warn = matches!(status, OrderStatus::Warn);
     let success = !is_image && matches!(status, OrderStatus::Success);
-    let tint = if is_image {
+    let tint = if is_image && !is_warn {
         None
     } else {
         match status {
@@ -15676,23 +15752,22 @@ fn msg_row(
                 GREEN_TINT,
                 Color32::from_rgb(0xDD, 0xF3, 0xE7),
             )),
-            // 信息：整行黄色。
-            OrderStatus::Info => Some((
-                GOLD_BG,
-                Color32::from_rgb(0xFF, 0xF1, 0xC8),
-            )),
+            // 预警：整行浅紫底。
+            OrderStatus::Warn => Some((PURPLE_BG, PURPLE_HOVER)),
         }
     };
     // 选中行的底色比该状态的普通底色再深一档，和「成功绿底」区分开，
     // 否则成功行被选中时看不出高亮。
-    let selected_bg = if is_image {
+    let selected_bg = if is_warn {
+        PURPLE_SELECTED
+    } else if is_image {
         BLUE_HOVER
     } else {
         match status {
             OrderStatus::Doubtful => Color32::from_rgb(0xCF, 0xE2, 0xF8),
             OrderStatus::Failed => Color32::from_rgb(0xFF, 0xD8, 0xD3),
             OrderStatus::Success => Color32::from_rgb(0xC9, 0xEB, 0xD8),
-            OrderStatus::Info => Color32::from_rgb(0xFF, 0xE4, 0xA6),
+            OrderStatus::Warn => PURPLE_SELECTED,
         }
     };
     let bg = if selected {
@@ -15709,39 +15784,44 @@ fn msg_row(
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
     }
-    let (status_label, status_color, fg) = if is_image {
+    let (status_label, status_color, fg) = if is_warn {
+        // 预警优先于「图片」等标签：这条注单既超限又是图片时也显示预警。
+        ("预警", PURPLE, PURPLE)
+    } else if is_image {
         ("图片", BLUE_FG, TEXT)
     } else {
         match status {
             OrderStatus::Doubtful => ("存疑", BLUE_FG, BLUE_FG),
             OrderStatus::Failed => ("失败", RED, RED),
             OrderStatus::Success => ("成功", GREEN_DEEP, GREEN_DEEP),
-            OrderStatus::Info => ("信息", GOLD_FG, GOLD_FG),
+            OrderStatus::Warn => ("预警", PURPLE, PURPLE),
         }
     };
-    let sep_color = if is_info {
-        GOLD_FG
+    let sep_color = if is_warn {
+        PURPLE
     } else if success {
         GREEN_DEEP
     } else {
         MUTED
     };
-    let time_color = if is_info {
-        GOLD_FG
+    let time_color = if is_warn {
+        PURPLE
     } else if success {
         GREEN_DEEP
     } else {
         SUB
     };
     if selected {
-        let bar = if is_image {
+        let bar = if is_warn {
+            PURPLE
+        } else if is_image {
             BLUE_FG
         } else {
             match status {
                 OrderStatus::Doubtful => BLUE_FG,
                 OrderStatus::Failed => RED,
                 OrderStatus::Success => GREEN,
-                OrderStatus::Info => GOLD_FG,
+                OrderStatus::Warn => PURPLE,
             }
         };
         // 选中标识竖线加粗到 3px，配合更深的选中底色，一眼能看出当前选中的是哪一条。

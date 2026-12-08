@@ -159,6 +159,13 @@ kw	multiplication	拖
 kw	multiplication	t
 kw	multiplication	T
 kw	multiplication	碰
+kw	multiplication	×
+kw	multiplication	✕
+kw	multiplication	✖
+kw	multiplication	Ⅹ
+kw	multiplication	X
+kw	multiplication	x
+kw	multiplication	托
 kw	range	至
 kw	range	到
 kw	intersection	v

@@ -125,6 +125,8 @@ kw	stakePrefix	个
 kw	stakePrefix	号
 kw	stakePrefix	每个号各
 kw	stakePrefix	每个号码
+kw	stakePrefix	每一组
+kw	stakePrefix	每一组各
 kw	totalStake	总共
 kw	totalStake	合计
 kw	totalStake	共
@@ -161,10 +163,18 @@ kw	multiplication	拖
 kw	multiplication	t
 kw	multiplication	T
 kw	multiplication	碰
+kw	multiplication	×
+kw	multiplication	✕
+kw	multiplication	✖
+kw	multiplication	Ⅹ
+kw	multiplication	X
+kw	multiplication	x
+kw	multiplication	托
 kw	range	至
 kw	range	到
 kw	intersection	v
 kw	intersection	V
+kw	lineTailIgnore	
 zodiac
 zodiac	候	猴
 zodiac	免	兔
