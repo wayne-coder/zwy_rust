@@ -323,6 +323,8 @@ fn number_separators_inconsistent(
     let type_hits = find_play_hits(line, settings);
     let (stake_hits, _) = extract_stakes(line, settings, &type_hits, false);
     let stake_spans: Vec<(usize, usize)> = stake_hits.iter().map(|h| (h.pos, h.end)).collect();
+    // 玩法词里的数字不算号码：`3中3` 的 3 不是号码间隔的一端。
+    let play_spans: Vec<(usize, usize)> = type_hits.iter().map(|h| (h.start, h.end)).collect();
 
     let chars: Vec<(usize, char)> = line.char_indices().collect();
     // 乘法分隔词（拖 / × / X…）是拖注分组的边界，不参与号码间隔符一致性比较。
@@ -347,7 +349,8 @@ fn number_separators_inconsistent(
         }
         let end = chars.get(i).map_or(line.len(), |(p, _)| *p);
         let in_stake = stake_spans.iter().any(|&(s, e)| start >= s && end <= e);
-        if in_stake {
+        let in_play = play_spans.iter().any(|&(s, e)| start >= s && end <= e);
+        if in_stake || in_play {
             continue;
         }
         if let Some(pe) = prev_end {
@@ -1810,8 +1813,7 @@ fn starts_with_note_head(text: &str, settings: &KeywordSettings) -> bool {
     prefix_is_picks(&t[..first.start])
 }
 
-fn prefix_is_picks(prefix: &str) -> bool {
-    let mut chars = prefix.chars();
+fn prefix_is_picks(prefix: &str) -> bool {    let mut chars = prefix.chars();
     while let Some(c) = chars.next() {
         if c.is_whitespace() || is_separator(c) {
             continue;
@@ -1831,6 +1833,16 @@ fn prefix_is_picks(prefix: &str) -> bool {
         return false;
     }
     true
+}
+
+/// 摘掉文本里的金额、玩法词和地区词之后，是否还剩号码。
+/// 逗号 / 句号后面要出现自己的号码才算「下一笔」，否则只是前面号码的
+/// 追加玩法（`…各，20，门，二中二。各，10`）。
+fn has_picks_before_own_stake(text: &str, settings: &KeywordSettings) -> bool {
+    let (_, cleaned) = extract_stakes(text, settings, &[], false);
+    let rest = strip_all_play_keywords(&cleaned, settings);
+    let (rest, _) = strip_regions(&rest, settings);
+    line_has_picks(&rest, settings)
 }
 
 /// 按「备注分块符」把一行切成若干块。
@@ -1882,6 +1894,10 @@ fn split_note_blocks(
                     &s[pos + c.len_utf8()..],
                     settings,
                 ) || dot_joins_regions(
+                    &s[start..pos],
+                    &s[pos + c.len_utf8()..],
+                    settings,
+                ) || dot_joins_play_amount_notes(
                     &s[start..pos],
                     &s[pos + c.len_utf8()..],
                     settings,
@@ -1959,7 +1975,10 @@ fn split_note_blocks(
                 line_has_picks(left, settings)
                     && line_has_explicit_stake(left, settings)
                     && ((starts_with_note_head(right, settings)
-                        && (head_decl.is_none() || head_heads_numbers))
+                        && (head_decl.is_none() || head_heads_numbers)
+                        // 右块摘掉地区 / 玩法 / 金额后还得剩下号码，才算下一笔
+                        // 的开头；`门，二中二。各，10` 只是给前面号码追加玩法。
+                        && has_picks_before_own_stake(right, settings))
                         // `猪包120，8-30`：右块是「号码-金额」的独立一注，自己的
                         // 金额不能被左边的「包120」吞掉。
                         || starts_with_dash_amount_bet(right, settings))
@@ -3183,6 +3202,14 @@ fn region_amount_only_line(line: &str, settings: &KeywordSettings) -> bool {
     if stakes.is_empty() {
         return false;
     }
+    // 「共 / 总共」是总额：它是整注（或整段）的总金额，不是这个地区单独的
+    // 每注金额，不能展开成再出一份（否则同一注会重复）。
+    if stakes
+        .iter()
+        .any(|h| matches!(h.stake.kind, StakeKind::Total))
+    {
+        return false;
+    }
     let picks = strip_all_play_keywords(&cleaned, settings);
     normalize_content(&apply_variants(&picks, settings)).is_empty()
 }
@@ -3817,6 +3844,17 @@ fn nearest_stake_below(lines: &[&str], settings: &KeywordSettings) -> Option<Sta
         let picks = strip_all_play_keywords(&cleaned, settings);
         let content = normalize_content(&apply_variants(&picks, settings));
         if content.is_empty() {
+            // 单独一行只写金额（`各10`）：它本身就是每注 / 每组金额，可以给
+            // 上面的号码行沿用；总额（`共100`）不是每注金额，不借。
+            if stakes.len() == 1
+                && !line.contains('+')
+                && matches!(
+                    stakes[0].stake.kind,
+                    StakeKind::PerBet | StakeKind::PerGroup
+                )
+            {
+                return Some(stakes[0].stake);
+            }
             continue;
         }
         if let Some(h) = stakes
@@ -4233,6 +4271,9 @@ pub(crate) fn convert_with_default_region(
     // 最近一次写玩法的行是否同时写了生肖 / 号码（不是纯玩法头）。
     // 纯玩法头后面的生肖行继续沿用该玩法；已经单独成注的行后面的生肖行不再沿用。
     let mut paragraph_last_play_with_picks = false;
+    // 本段只要有一行把玩法（平特 / 连肖）和生肖写在同一行，这一段其它
+    // 「只写生肖 + 金额」的行就存在「继续这个玩法还是默认特码」的歧义。
+    let mut paragraph_play_with_picks_any = false;
 
     // 一行出现三个以上「拖」时，先按用户口径把这行的「拖」全换成「.」：
     // 三个以上的对乘符号多半是敲错了，不再自动按拖注展开，交人工复核。
@@ -4355,6 +4396,7 @@ pub(crate) fn convert_with_default_region(
             paragraph_amount_lines_inherit_play = false;
             paragraph_last_play = None;
             paragraph_last_play_with_picks = false;
+            paragraph_play_with_picks_any = false;
             paragraph_start = true;
             paragraph_stake = None;
             paragraph_has_stake = false;
@@ -4395,6 +4437,11 @@ pub(crate) fn convert_with_default_region(
             paragraph_any_play = para
                 .iter()
                 .any(|l| !find_play_hits(l, settings).is_empty());
+            // 段内是否有「玩法 + 生肖」写在同一行（`猪猴平特各500`）：
+            // 这决定了其它只写生肖 + 金额的行是否要按默认特码并提示确认。
+            paragraph_play_with_picks_any = para.iter().any(|l| {
+                !find_play_hits(l, settings).is_empty() && line_has_picks(l, settings)
+            });
             // 段内有两行以上「只写号码+金额、没写玩法」，且段首或段尾写了玩法：
             // 玩法是给整段的，这些行都应继承它，而不是按默认特码处理。
             let amount_only_lines = para
@@ -4768,28 +4815,26 @@ pub(crate) fn convert_with_default_region(
             ));
         }
 
-        // 上一行已经把生肖写在玩法同一行（`平特虎100`）并且单独成注，本行只写
-        // 「生肖 + 金额」（`虎各200`）：是继续上面的平特，还是默认特码，两种读法
-        // 的金额口径完全不同（每组 vs 每个号码）。按默认特码处理并交人工确认，
-        // 与「虎各200 / 平特虎100」的写法保持一致，不再静默沿用。
+        // 本段有「平特 / 连肖」和生肖写在同一行（`猪猴平特各500`），本行只写
+        // 「生肖 + 金额」：是继续这个玩法，还是默认特码，两种读法的金额口径完全
+        // 不同（每组 vs 每个号码）。按默认特码处理并交人工确认，与「虎各200 /
+        // 平特虎100」的写法保持一致，不再静默沿用。
         if type_hits.is_empty()
             && paragraph_plays.is_empty()
             && paragraph_multi_play_inherit.is_none()
-            && paragraph_last_play_with_picks
-            && paragraph_last_play
-                .as_ref()
-                .is_some_and(|(_, kind, _)| matches!(kind, PlayKind::FlatSpecial))
-            && content_is_zodiac_only(&content_text)
+            && matches!(play.1, PlayKind::FlatSpecial | PlayKind::LianXiao(_))
+            && (paragraph_last_play_with_picks || paragraph_play_with_picks_any)
+            && content_is_zodiac_only(&normalize_content(&apply_variants(
+                &content_text,
+                settings,
+            )))
         {
-            let last_name = paragraph_last_play
-                .as_ref()
-                .map(|(name, _, _)| name.clone())
-                .unwrap_or_default();
+            let last_name = play.0.clone();
             play = ("特码".to_string(), PlayKind::Special);
             says_union = false;
             out.doubtful = true;
             out.reasons.push(format!(
-                "第 {line_no} 行：这行只写了生肖和金额、没写玩法；上一行「{last_name}」已经把生肖写在玩法同一行里，无法确定本行是继续「{last_name}」还是默认特码，当前按默认特码处理，请确认。"
+                "第 {line_no} 行：这行只写了生肖和金额、没写玩法；本段「{last_name}」已经把生肖写在玩法同一行里，无法确定本行是继续「{last_name}」还是默认特码，当前按默认特码处理，请确认。"
             ));
         }
 
@@ -7630,6 +7675,32 @@ fn dot_joins_regions(left: &str, right: &str, settings: &KeywordSettings) -> boo
     ends_with_region(left, settings) && is_region_header(right, settings)
 }
 
+/// `…复式特碰。3中3。每组各10`：句号紧跟在玩法词后面、后面又是这一注的
+/// 每注 / 每组金额时，它只是标点，不是备注分块符；否则拆开后「3中3」
+/// 单独成块、没有号码，玩法就丢了。
+fn dot_joins_play_amount_notes(
+    left: &str,
+    right: &str,
+    settings: &KeywordSettings,
+) -> bool {
+    if !line_has_picks(left, settings) {
+        return false;
+    }
+    // 左边必须以玩法词结尾（`…复式特碰`），说明句号后面是同一注的补充说明。
+    let left_trim = left.trim_end();
+    let ends_with_play = find_play_hits(left_trim, settings)
+        .iter()
+        .any(|h| h.end == left_trim.len());
+    if !ends_with_play {
+        return false;
+    }
+    // 右边要有每注 / 每组金额；「=30」这种总额汇总仍然按分块处理。
+    let (stakes, _) = extract_stakes(right, settings, &[], false);
+    stakes
+        .iter()
+        .any(|h| !matches!(h.stake.kind, StakeKind::Total))
+}
+
 /// `碰` 作为拖注分隔符时两边应该各有一组投注内容（号码 / 生肖 / 属性词）。
 /// 如果两边不是这类内容，这个字更可能是指「特碰」，交人工复核。
 fn lone_peng_ambiguous(line: &str, settings: &KeywordSettings) -> bool {
@@ -7822,7 +7893,20 @@ fn resolve_paragraph_regions(
         .find(|(i, ids)| ids.len() >= 2 && (*i == 0 || *i == last))
         .map(|(_, ids)| ids.clone())
     {
-        return (per_line.iter().map(|_| decl.clone()).collect(), false);
+        let resolved: Vec<Vec<Region>> = per_line
+            .iter()
+            .map(|ids| {
+                // 这一行自己写了地区、且都在整段声明里：保留这一行自己的写法。
+                // 例如 `…一组10新` + 后面几行 `…各1新香`：第一行只出澳门，
+                // 不要被段尾的「新香」复制成澳门 + 香港两份。
+                if !ids.is_empty() && ids.iter().all(|r| decl.contains(r)) {
+                    ids.clone()
+                } else {
+                    decl.clone()
+                }
+            })
+            .collect();
+        return (resolved, false);
     }
 
     // 段内有独立彩种头行：按头行位置分段，头行只影响它后面的内容，直到下一个头行。
@@ -12048,15 +12132,19 @@ mod tests {
             out.reasons
         );
 
-        // 真正的生肖续行仍然继承前面的连肖，不会误判成特码。
+        // 连肖和生肖写在同一行时，后面的生肖续行同样存在「继续连肖还是默认
+        // 特码」的歧义（与「平特」同一规则），按默认特码处理并提示确认。
         let out = conv("三连肖 牛虎龙各10\n蛇兔虎各10");
         let lines: Vec<&str> = out.bets.iter().map(|b| b.line.as_str()).collect();
         assert_eq!(
             lines,
-            vec!["澳 三连肖 牛,虎,龙 各组 10", "澳 三连肖 蛇,兔,虎 各组 10"]
+            vec!["澳 三连肖 牛,虎,龙 各组 10", "澳 特码 蛇,兔,虎 各数 10"]
         );
+        assert!(out.doubtful, "{:?}", out.reasons);
         assert!(
-            !out.reasons.iter().any(|r| r.contains("是否继续连肖")),
+            out.reasons
+                .iter()
+                .any(|r| r.contains("无法确定本行是继续「三连肖」")),
             "{:?}",
             out.reasons
         );
@@ -14229,6 +14317,259 @@ mod regression_cases {
             assert!(!out.doubtful, "{text:?} → {:?}", out.reasons);
             assert_eq!(out.total_stake, 70.0 * 6.0, "{text:?}");
         }
+    }
+
+    #[test]
+    fn punctuation_between_play_and_amount_keeps_both_plays() {
+        // 逗号 / 句号后面只是「地区 / 玩法 / 金额」的追加声明时，不能拆块：
+        // 否则「二中二」会变成没有号码的孤块被丢掉。
+        for text in [
+            "11，30，37，三中三，各，20，门，二中二。各，10,门",
+            "11，30，37，三中三，各，20，门，二中二，各，10,门",
+            "11 30 37 三中三 各20 门 二中二 各10 门",
+            "11,30,37,三中三,各20,门,二中二各10,门",
+        ] {
+            let out = conv(text);
+            assert_eq!(
+                lines(&out),
+                vec![
+                    "澳 三中三 11,30,37 各组 20",
+                    "澳 二中二 11,30,37 各组 10",
+                ],
+                "{text:?} → {:?}",
+                out.reasons
+            );
+            assert!(!out.doubtful, "{text:?} → {:?}", out.reasons);
+        }
+    }
+
+    #[test]
+    fn sentence_period_before_bare_play_keeps_it() {
+        // `。` 后面只是这一注的玩法 / 金额声明时（`…复式特碰。3中3。每组各10`），
+        // 句号只是标点，不能拆块把「3中3」变成没有号码的孤块。
+        for text in [
+            "05.06.09.33.27.39.37.49复式特碰。3中3。每组各10",
+            "05.06.09.33.27.39.37.49复式特碰 3中3 每组各10",
+            "05.06.09.33.27.39.37.49复式特碰，3中3，每组各10",
+            "05.06.09.33.27.39.37.49复式特碰3中3每组各10",
+        ] {
+            let out = conv(text);
+            assert_eq!(
+                lines(&out),
+                vec![
+                    "澳 特碰 05,06,09,33,27,39,37,49 各组 10",
+                    "澳 三中三 05,06,09,33,27,39,37,49 各组 10",
+                ],
+                "{text:?} → {:?}",
+                out.reasons
+            );
+            assert!(!out.doubtful, "{text:?} → {:?}", out.reasons);
+        }
+
+        // 句号后面是另一注的号码时，仍然按分块处理。
+        let out = conv("三中三 1,2,3 各10。特码 28 各5");
+        assert_eq!(
+            lines(&out),
+            vec!["澳 三中三 01,02,03 各组 10", "澳 特码 28 各数 5"],
+            "{:?}",
+            out.reasons
+        );
+    }
+
+    #[test]
+    fn explicit_single_region_line_keeps_own_region() {
+        // 段尾「新香」是整段声明，但第一行自己写了「新」（澳门）：
+        // 第一行只出澳门，不能被复制成澳门 + 香港。
+        let out = conv(
+            "18+23+34，三中三一组10新\n\
+             38-30-27-28-31三中三各1，二中二各1新香",
+        );
+        assert_eq!(
+            lines(&out),
+            vec![
+                "澳 三中三 18,23,34 各组 10",
+                "港 三中三 38,30,27,28,31 各组 1",
+                "澳 三中三 38,30,27,28,31 各组 1",
+                "港 二中二 38,30,27,28,31 各组 1",
+                "澳 二中二 38,30,27,28,31 各组 1",
+            ],
+            "{:?}",
+            out.reasons
+        );
+        assert!(!out.doubtful, "{:?}", out.reasons);
+
+        // 第一行没写地区时，仍然沿用整段声明（两行都出港澳）。
+        let out = conv(
+            "18+23+34，三中三一组10\n\
+             38-30-27-28-31三中三各1新香",
+        );
+        assert_eq!(
+            out.bets.iter().map(|b| b.lottery.as_str()).collect::<Vec<_>>(),
+            vec!["香港", "澳门", "香港", "澳门"]
+        );
+    }
+
+    #[test]
+    fn bare_zodiac_lines_beside_flat_special_default_to_special_with_doubt() {
+        // 同一段里有「平特 + 生肖」写在同一行，其它只写生肖 + 金额的行
+        // 没有明确玩法：按默认特码处理，但必须存疑（金额口径不同）。
+        let out = conv("龙狗各30，\n牛猴鸡猪各20,\n虎各号100，\n猪猴平特各500。");
+        assert_eq!(
+            lines(&out),
+            vec![
+                "澳 特码 龙,狗 各数 30",
+                "澳 特码 牛,猴,鸡,猪 各数 20",
+                "澳 特码 虎 各数 100",
+                "澳 平特 猪,猴 各组 500",
+            ],
+            "{:?}",
+            out.reasons
+        );
+        assert!(out.doubtful);
+        for n in 1..=3 {
+            assert!(
+                out.reasons
+                    .iter()
+                    .any(|r| r.starts_with(&format!("第 {n} 行：")) && r.contains("平特")),
+                "{:?}",
+                out.reasons
+            );
+        }
+
+        // 平特写在最前面也一样：后面的生肖行按特码处理并提示。
+        let out = conv("猪猴平特各500。\n龙狗各30，\n牛猴鸡猪各20,\n虎各号100 ");
+        assert_eq!(
+            lines(&out),
+            vec![
+                "澳 平特 猪,猴 各组 500",
+                "澳 特码 龙,狗 各数 30",
+                "澳 特码 牛,猴,鸡,猪 各数 20",
+                "澳 特码 虎 各数 100",
+            ],
+            "{:?}",
+            out.reasons
+        );
+        assert!(out.doubtful);
+        assert!(
+            out.reasons
+                .iter()
+                .any(|r| r.starts_with("第 2 行：") && r.contains("平特")),
+            "{:?}",
+            out.reasons
+        );
+
+        // 连肖同一规则。
+        let out = conv("牛虎龙三连肖100\n蛇各20");
+        assert_eq!(
+            lines(&out),
+            vec!["澳 三连肖 牛,虎,龙 各组 100", "澳 特码 蛇 各数 20"],
+            "{:?}",
+            out.reasons
+        );
+        assert!(out.doubtful);
+        assert!(
+            out.reasons
+                .iter()
+                .any(|r| r.contains("无法确定本行是继续「三连肖」")),
+            "{:?}",
+            out.reasons
+        );
+    }
+
+    #[test]
+    fn overbroad_stake_prefix_config_keeps_notes_clean() {
+        // 用户曾把「-」错误地配成投注金额前缀词，导致 `29-300` 这类注单识别失败。
+        // 现在这种配置不能再影响「号码-金额」和「生肖 + 一个号N斤」的识别。
+        let mut s = KeywordSettings::default();
+        let mut v = s.get(Field::StakePrefix).to_vec();
+        v.push("-".to_string());
+        s.set(Field::StakePrefix, v);
+
+        let out = convert("29-300\n41-100", &s);
+        assert_eq!(
+            out.bets.iter().map(|b| b.line.clone()).collect::<Vec<_>>(),
+            vec!["澳 特码 29 各数 300", "澳 特码 41 各数 100"],
+            "{:?}",
+            out.reasons
+        );
+
+        let out = convert("龙马兔牛猴猪一个号20斤", &s);
+        assert_eq!(
+            out.bets.iter().map(|b| b.line.clone()).collect::<Vec<_>>(),
+            vec!["澳 特码 龙,马,兔,牛,猴,猪 各数 20"],
+            "{:?}",
+            out.reasons
+        );
+        assert!(!out.doubtful, "{:?}", out.reasons);
+    }
+
+    #[test]
+    fn zodiac_list_with_jin_unit_converts() {
+        // 用户反馈「微信里有、软件里没有」的那条：文本本身能正常转换，
+        // 说明丢失发生在读取 / 过滤阶段，不是识别失败。
+        let out = conv("龙马兔牛猴猪一个号20斤");
+        assert_eq!(
+            lines(&out),
+            vec!["澳 特码 龙,马,兔,牛,猴,猪 各数 20"],
+            "{:?}",
+            out.reasons
+        );
+        assert!(!out.doubtful, "{:?}", out.reasons);
+        assert!(!out.invalid, "{:?}", out.reasons);
+    }
+
+    #[test]
+    fn stake_only_line_applies_to_line_above() {
+        // `号码行` + 下一行单独写「各10」：10 是这一行的金额，
+        // 不能被下面别的行（各30 / 各100）抢走。
+        let out = conv("47.40.48.41.28.29.24.6.2.43\n各10\n4.26.9.46各30\n5.8各100");
+        assert_eq!(
+            lines(&out),
+            vec![
+                "澳 特码 47,40,48,41,28,29,24,06,02,43 各数 10",
+                "澳 特码 04,26,09,46 各数 30",
+                "澳 特码 05,08 各数 100",
+            ],
+            "{:?}",
+            out.reasons
+        );
+        assert_eq!(out.total_stake, 10.0 * 10.0 + 30.0 * 4.0 + 100.0 * 2.0);
+        // 金额写在单独一行，仍提示人工确认（既有规则）。
+        assert!(out.reasons.iter().any(|r| r.contains("沿用")), "{:?}", out.reasons);
+
+        // 「共100」是总额，不能当成每注金额借给上面的号码行。
+        let out = conv("47.40.48.41.28.29.24.6.2.43\n共300\n各10");
+        assert_eq!(
+            lines(&out),
+            vec!["澳 特码 47,40,48,41,28,29,24,06,02,43 各数 10"],
+            "{:?}",
+            out.reasons
+        );
+    }
+
+    #[test]
+    fn region_total_line_is_not_expanded_as_a_second_bet() {
+        // 「地区 + 共 N」是这一注的总额，不是某个地区单独的每注金额：
+        // 不能按「地区 + 金额」再展开一份（否则同一注会重复出一遍）。
+        for text in [
+            "29.46.31.25.17，3中3各30\n奥共300",
+            "29.46.31.25.17，3中3各30\n共300",
+            "29.46.31.25.17，3中3各30\n澳门共300",
+        ] {
+            let out = conv(text);
+            assert_eq!(
+                lines(&out),
+                vec!["澳 三中三 29,46,31,25,17 各组 30"],
+                "{text:?} → {:?}",
+                out.reasons
+            );
+            assert!(!out.doubtful, "{text:?} → {:?}", out.reasons);
+            assert_eq!(out.total_stake, 300.0, "{text:?}");
+        }
+
+        // 「地区 + 各 N」仍然按地区各出一份（两种写法要区分开）。
+        let out = conv("29.46.31.25.17，3中3各30\n奥各30");
+        assert_eq!(lines(&out).len(), 2, "{:?}", out.reasons);
     }
 
     #[test]

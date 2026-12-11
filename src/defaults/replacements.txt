@@ -8,5 +8,5 @@ rule	二🀄️二	二中二
 rule	特码碰	特碰
 rule	三中二中	三中三二中二
 rule	三中二中二	三中三二中二
-rule	复三	三中三
-rule	复二	二中二
+rule	③中③	三中三
+rule	莲	连

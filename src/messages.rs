@@ -214,7 +214,7 @@ fn collect(
                 None => String::new(),
             };
             let sql = format!(
-                "SELECT local_type, real_sender_id, create_time, message_content, compress_content, sort_seq, local_id \
+                "SELECT local_type, real_sender_id, create_time, message_content, compress_content, sort_seq, local_id, rowid \
                  FROM \"{table}\" WHERE create_time >= {} AND create_time <= {}{} \
                  ORDER BY sort_seq, local_id",
                 req.start_ts, req.end_ts, since_sql
@@ -262,7 +262,7 @@ fn collect(
             // 读不到，原注单就会一直留在「未撤回」。主查询已经按 `seen` 去重，
             // 同一行不会重复进入列表。
             let notice_sql = format!(
-                "SELECT local_type, real_sender_id, create_time, message_content, compress_content, sort_seq, local_id \
+                "SELECT local_type, real_sender_id, create_time, message_content, compress_content, sort_seq, local_id, rowid \
                  FROM \"{table}\" WHERE create_time >= {notice_from} AND create_time <= {notice_to} \
                  AND ((local_type & 0xFFFF) IN (10000, 10002) \
                       OR message_content LIKE '%revokemsg%' \
@@ -505,7 +505,7 @@ fn load_name2id(conn: &Conn) -> HashMap<i64, String> {
 /// 把 `Msg_*` 表的一行解析成列表用的消息；撤回提示顺带解析出原消息 sort。
 ///
 /// 查询列的顺序固定为：`local_type, real_sender_id, create_time,
-/// message_content, compress_content, sort_seq, local_id`。
+/// message_content, compress_content, sort_seq, local_id, rowid`。
 fn row_to_msg(
     conn: &Conn,
     table: &str,
@@ -559,7 +559,10 @@ fn row_to_msg(
     };
     // 同一秒的多条消息（尤其是 sort_seq 为 0 的库）sort 会相同，必须再带上
     // 表内自增 local_id，才能把本地编辑 / 取消存疑对应到唯一一条消息。
+    // 个别消息（系统消息 / 旧库）local_id 为 0 或 NULL：退回 SQLite 的行号 rowid
+    // 兜底，保证每条消息都有唯一 id，避免「同秒同内容」的消息被去重误杀。
     let local_id = r.int(6);
+    let local_id = if local_id > 0 { local_id } else { r.int(7) };
     let nick = if sender.is_empty() {
         "系统".to_string()
     } else {

@@ -36,6 +36,7 @@ mod settle;
 mod sqlite;
 mod times;
 mod ui;
+mod updater;
 mod win_style;
 mod xiaoma_dup;
 mod xiaoma_merge;
@@ -334,6 +335,9 @@ fn main() -> eframe::Result {
             }
         }
     }
+
+    // 启动后的后台静默更新检查改由 UI 层触发（ViewerApp::new 里会自动跑一次），
+    // 发现新版后由「发现新版本」弹窗统一展示，避免在这里重复检查、结果没人看。
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1090.0, 780.0])

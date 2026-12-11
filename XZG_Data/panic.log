@@ -1,0 +1,5 @@
+===== 2026-12-09 20:09:19 =====
+panicked at src\convert.rs:8468:40:
+end byte index 15 is not a char boundary; it is inside '各' (bytes 14..17 of string)
+at src\convert.rs:8468:40
+

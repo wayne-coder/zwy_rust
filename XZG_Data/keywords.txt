@@ -27,6 +27,7 @@ kw	twoInTwo	二中2
 kw	twoAllHit	二全中
 kw	twoAllHit	2全中
 kw	threeInTwo	三中二
+kw	threeInTwo	3中2
 kw	specialHit	特碰
 kw	specialHit	特串
 kw	specialNumber	特码

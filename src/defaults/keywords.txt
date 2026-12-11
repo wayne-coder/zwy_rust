@@ -22,9 +22,12 @@ kw	twoInTwo	二🀄️二
 kw	twoInTwo	2🀄️2
 kw	twoInTwo	2🀄️二
 kw	twoInTwo	二🀄️2
+kw	twoInTwo	2中二
+kw	twoInTwo	二中2
 kw	twoAllHit	二全中
 kw	twoAllHit	2全中
 kw	threeInTwo	三中二
+kw	threeInTwo	3中2
 kw	specialHit	特碰
 kw	specialHit	特串
 kw	specialNumber	特码
@@ -123,6 +126,8 @@ kw	stakePrefix	个
 kw	stakePrefix	号
 kw	stakePrefix	每个号各
 kw	stakePrefix	每个号码
+kw	stakePrefix	每一组
+kw	stakePrefix	每一组各
 kw	totalStake	总共
 kw	totalStake	合计
 kw	totalStake	共
@@ -170,6 +175,7 @@ kw	range	至
 kw	range	到
 kw	intersection	v
 kw	intersection	V
+kw	lineTailIgnore	
 zodiac
 zodiac	候	猴
 zodiac	免	兔

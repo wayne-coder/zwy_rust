@@ -756,6 +756,20 @@ pub struct ViewerApp {
     wx_proc_running: bool,
     /// 微信从「未运行」变成「运行」后，隔几秒自动重检一次（等它自动登录完成）。
     wx_auto_check_at: Option<Instant>,
+
+    // 在线更新
+    /// 更新线程结果回传通道；`Some` 表示正在检查更新。
+    update_rx: Option<Receiver<crate::updater::UpdateOutcome>>,
+    /// 上次检查更新的提示：(是否错误, 文案)。
+    update_msg: Option<(bool, String)>,
+    /// 待展示的「发现新版本」详情（检查到新版后弹窗展示）。
+    update_available: Option<crate::updater::UpdateInfo>,
+    /// 是否正在安装更新（用户点「立即更新」后为 true）。
+    update_installing: bool,
+    /// 下载进度：(已下载字节, 总字节)，总字节为 0 表示未知。仅安装时非 None。
+    update_progress: Option<(u64, u64)>,
+    /// 更新弹窗里「完整更新日志」是否展开。
+    update_log_expanded: bool,
 }
 
 /// 赔率设置对话框当前编辑的对象。
@@ -1051,8 +1065,17 @@ impl ViewerApp {
             // 初值先取一次，避免「启动时微信本来就在运行」被当成刚启动而自动重检。
             wx_proc_running: !crate::keyextract::weixin_pids().is_empty(),
             wx_auto_check_at: None,
+            update_rx: None,
+            update_msg: None,
+            update_available: None,
+            update_installing: false,
+            update_progress: None,
+            update_log_expanded: false,
         };
         app.rebuild_info_codes();
+        // 启动后后台静默检查一次更新：发现新版由「发现新版本」弹窗统一展示。
+        // 3 秒延迟已内置在 check_in_background 里，避免和启动初始化抢资源。
+        app.start_update_check();
         app
     }
 
@@ -1515,13 +1538,7 @@ impl ViewerApp {
             // 引用不参与注单转换，进「引用列表」独立窗口；优先于下面的占位过滤：
             // 正文就算是「1」也仍然保留。
             if r.kind == "引用" {
-                let key = (
-                    r.sort,
-                    r.chat.clone(),
-                    r.nick.clone(),
-                    r.content.clone(),
-                    r.local_id,
-                );
+                let key = order_key(&r);
                 if self.reference_keys.insert(key) {
                     self.references.push(r);
                     new_reference = true;
@@ -1546,13 +1563,7 @@ impl ViewerApp {
                 continue;
             }
             // 带上会话 username：同一成员在不同群聊里的消息必须各自保留。
-            let key = (
-                r.sort,
-                r.chat.clone(),
-                r.nick.clone(),
-                r.content.clone(),
-                r.local_id,
-            );
+            let key = order_key(&r);
             if self.order_keys.insert(key) {
                 // 新增的注单自动跑一次「提交」转换，选中时直接显示明细。
                 // 批量导入的转换已在导入线程完成，这里直接取用。
@@ -1572,6 +1583,9 @@ impl ViewerApp {
                 }
                 self.auto_converted.insert(ekey, conv);
                 self.orders.push(r);
+            } else {
+                // 去重命中：记录到日志，避免「微信里有、软件里没有」时无从排查。
+                skipped.push(skip_line(&r, "重复消息（去重命中）"));
             }
         }
         self.orders.sort_by_key(order_sort_key);
@@ -1638,13 +1652,7 @@ impl ViewerApp {
 
         // 从注单 / 引用里移除（被撤回的可能本来就不在列表里）。只移除正文
         // 一致的那条：同一秒同发送人的其它消息 key 相同，不能一起删。
-        let row_key = (
-            target.sort,
-            target.chat.clone(),
-            target.nick.clone(),
-            target.content.clone(),
-            target.local_id,
-        );
+        let row_key = order_key(&target);
         self.orders
             .retain(|o| !(revoke_key_of(o) == key && revoked_is_row(&record, o)));
         self.order_keys.remove(&row_key);
@@ -1793,7 +1801,7 @@ impl ViewerApp {
         let Some(i) = self.orders.iter().position(|r| {
             r.sort == old.0
                 && r.chat == old.1
-                && r.nick == old.2
+                && r.sender == old.2
                 && r.content == old.3
                 && r.local_id == old.4
         }) else {
@@ -1804,7 +1812,7 @@ impl ViewerApp {
         let new_key = (
             self.orders[i].sort,
             self.orders[i].chat.clone(),
-            self.orders[i].nick.clone(),
+            self.orders[i].sender.clone(),
             text,
             self.orders[i].local_id,
         );
@@ -2212,7 +2220,7 @@ impl ViewerApp {
         self.order_keys.retain(|k| {
             !(k.0 == row.sort
                 && k.1 == row.chat
-                && k.2 == row.nick
+                && k.2 == row.sender
                 && k.3 == row.content
                 && k.4 == row.local_id)
         });
@@ -3734,17 +3742,11 @@ impl ViewerApp {
 
     /// 把一条引用从引用列表里移除。
     fn remove_reference(&mut self, row: &MsgRow) {
-        let key = (
-            row.sort,
-            row.chat.clone(),
-            row.nick.clone(),
-            row.content.clone(),
-            row.local_id,
-        );
+        let key = order_key(row);
         self.references.retain(|r| {
             !(r.sort == key.0
                 && r.chat == key.1
-                && r.nick == key.2
+                && r.sender == key.2
                 && r.content == key.3
                 && r.local_id == key.4)
         });
@@ -3859,13 +3861,7 @@ impl ViewerApp {
         self.page = Page::Home;
         // 从「引用」页签定位回来时切回注单列表，用户才看得到选中行。
         self.order_tab = OrderTab::Active;
-        let key = (
-            target_row.sort,
-            target_row.chat.clone(),
-            target_row.nick.clone(),
-            target_row.content.clone(),
-            target_row.local_id,
-        );
+        let key = order_key(&target_row);
         let conv = self
             .auto_converted
             .get(&edit_key(&target_row))
@@ -4343,6 +4339,14 @@ impl ViewerApp {
                     {
                         self.toggle_auth_dialog();
                     }
+                    ui.add_space(2.0);
+                    let updating = self.update_rx.is_some() || self.update_installing;
+                    if top_button_enabled(ui, "更新", 48.0, !updating)
+                        .on_hover_text("检查并安装最新版本")
+                        .clicked()
+                    {
+                        self.start_update_check();
+                    }
                 }
                 Page::Ledger => {
                     if top_button(ui, "←  返回主页", 84.0).clicked() {
@@ -4440,6 +4444,7 @@ impl ViewerApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // 账号 / 剩余时间已改到窗口标题（版本号后面），顶栏只保留读取状态。
+                // 更新提示/进度已移到窗口右下角（见 update_toast）。
                 match &self.state {
                     State::Ready(_) => {}
                     State::Loading => {
@@ -5435,13 +5440,7 @@ impl ViewerApp {
                 .find(|g| g.matches(&row))
                 .map(|g| g.name.clone());
         }
-        let key = (
-            row.sort,
-            row.chat.clone(),
-            row.nick.clone(),
-            row.content.clone(),
-            row.local_id,
-        );
+        let key = order_key(&row);
         let conv = self
             .auto_converted
             .get(&edit_key(&row))
@@ -8317,7 +8316,7 @@ impl ViewerApp {
                                             let r = &self.orders[i];
                                             sel.0 == r.sort
                                                 && sel.1 == r.chat
-                                                && sel.2 == r.nick
+                                                && sel.2 == r.sender
                                                 && sel.3 == r.content
                                                 && sel.4 == r.local_id
                                         }) {
@@ -8545,26 +8544,14 @@ impl ViewerApp {
             revoke_target: None,
         };
         if row.kind == "引用" {
-            let key = (
-                row.sort,
-                row.chat.clone(),
-                row.nick.clone(),
-                row.content.clone(),
-                row.local_id,
-            );
+            let key = order_key(&row);
             if self.reference_keys.insert(key) {
                 self.references.push(row);
             }
             self.last_update = now_hms();
             return;
         }
-        let key = (
-            row.sort,
-            row.chat.clone(),
-            row.nick.clone(),
-            row.content.clone(),
-            row.local_id,
-        );
+        let key = order_key(&row);
         if !self.order_keys.insert(key) {
             return;
         }
@@ -8673,13 +8660,7 @@ impl ViewerApp {
             quote: None,
             revoke_target: None,
         };
-        let key = (
-            row.sort,
-            row.chat.clone(),
-            row.nick.clone(),
-            row.content.clone(),
-            row.local_id,
-        );
+        let key = order_key(&row);
         if !self.order_keys.insert(key) {
             return;
         }
@@ -8706,13 +8687,7 @@ impl ViewerApp {
     ) {
         let row = self.orders[i].clone();
         let ekey = edit_key(&row);
-        let sel_key = (
-            row.sort,
-            row.chat.clone(),
-            row.nick.clone(),
-            row.content.clone(),
-            row.local_id,
-        );
+        let sel_key = order_key(&row);
         // 每帧只取状态的引用，不克隆整份 ConvertOutput；
         // 信息码需要缓存时才复制一份（避免 &mut self 冲突）。
         let status = match self.auto_converted.get(&ekey) {
@@ -8797,13 +8772,7 @@ impl ViewerApp {
         let Some(row) = self.orders.get(index).cloned() else {
             return;
         };
-        let key = (
-            row.sort,
-            row.chat.clone(),
-            row.nick.clone(),
-            row.content.clone(),
-            row.local_id,
-        );
+        let key = order_key(&row);
         let conv = self
             .auto_converted
             .get(&edit_key(&row))
@@ -8832,7 +8801,7 @@ impl ViewerApp {
                 let r = &self.orders[i];
                 r.sort == key.0
                     && r.chat == key.1
-                    && r.nick == key.2
+                    && r.sender == key.2
                     && r.content == key.3
                     && r.local_id == key.4
             })
@@ -11159,13 +11128,7 @@ impl ViewerApp {
             quote: None,
             revoke_target: None,
         };
-        let key = (
-            row.sort,
-            row.chat.clone(),
-            row.nick.clone(),
-            row.content.clone(),
-            row.local_id,
-        );
+        let key = order_key(&row);
         self.order_keys.insert(key.clone());
         self.auto_converted.insert(edit_key(&row), out.clone());
         self.orders.push(row.clone());
@@ -12021,15 +11984,7 @@ impl ViewerApp {
         self.order_keys = self
             .orders
             .iter()
-            .map(|r| {
-                (
-                    r.sort,
-                    r.chat.clone(),
-                    r.nick.clone(),
-                    r.content.clone(),
-                    r.local_id,
-                )
-            })
+            .map(order_key)
             .collect();
         let live: HashSet<EditKey> = self.orders.iter().map(edit_key).collect();
         self.auto_converted.retain(|k, _| live.contains(k));
@@ -12141,6 +12096,7 @@ impl eframe::App for ViewerApp {
         // 加载结果先处理：登录页上的「微信是否已登录」提示就靠它。
         self.poll();
         self.poll_auth();
+        self.poll_update();
         self.sync_window_title(&ctx);
         // 没登录（或心跳发现令牌失效）时只画登录页。
         if !self.auth.authenticated() {
@@ -12212,12 +12168,15 @@ impl eframe::App for ViewerApp {
                 self.bill_export_dialog(&ctx);
                 self.info_code_dialog(&ctx);
                 self.auth_dialog(&ctx);
+                self.update_dialog(&ctx);
             });
 
         // 独立窗口：引用类型消息列表。
         self.reference_window(&ctx);
         // 补读到的、不在注单列表里的被引用原文。
         self.quote_original_dialog(&ctx);
+        // 右下角更新提示 / 进度浮层。
+        self.update_toast(&ctx);
 
         if matches!(self.state, State::Loading)
             || matches!(self.orders_state, OrdersState::Loading(_))
@@ -12309,6 +12268,376 @@ impl ViewerApp {
             self.auth_open = false;
         }
         self.was_authenticated = now_authenticated;
+    }
+
+    /// 手动「检查更新」：起一个后台线程，把结果通过 channel 回传。
+    fn start_update_check(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.update_rx = Some(rx);
+        self.update_msg = Some((false, "正在帮你检查是否有新版本…".to_string()));
+        crate::updater::check_in_background(tx);
+    }
+
+    /// 用户点「立即更新」后，后台下载并安装。
+    fn start_update_install(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let info = match self.update_available.take() {
+            Some(i) => i,
+            None => return,
+        };
+        let (tx, rx) = channel();
+        self.update_rx = Some(rx);
+        self.update_installing = true;
+        self.update_progress = Some((0, 0));
+        self.update_msg = Some((false, "正在下载新版本，请稍候…".to_string()));
+        crate::updater::install_in_background(tx, info);
+    }
+
+    /// 轮询更新线程结果。
+    fn poll_update(&mut self) {
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(outcome) => match outcome {
+                    crate::updater::UpdateOutcome::Progress(done, total) => {
+                        // 下载进度：持续回传，不结束本次等待。
+                        self.update_progress = Some((done, total));
+                    }
+                    other => {
+                        self.update_rx = None;
+                        match other {
+                            crate::updater::UpdateOutcome::UpToDate(v) => {
+                                self.update_msg =
+                                    Some((false, format!("当前已是最新版本 v{v}，无需更新")));
+                            }
+                            crate::updater::UpdateOutcome::Available(info) => {
+                                // 检查到新版：清提示，弹出「发现新版本」弹窗。
+                                self.update_msg = None;
+                                self.update_available = Some(info);
+                            }
+                            crate::updater::UpdateOutcome::Updated(v) => {
+                                self.update_installing = false;
+                                self.update_progress = None;
+                                self.update_msg =
+                                    Some((false, format!("已更新到 v{v}，马上为你重启")));
+                            }
+                            crate::updater::UpdateOutcome::Failed(e) => {
+                                self.update_installing = false;
+                                self.update_progress = None;
+                                self.update_msg = Some((true, friendly_update_error(&e)));
+                            }
+                            crate::updater::UpdateOutcome::Progress(_, _) => unreachable!(),
+                        }
+                    }
+                },
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                    self.update_installing = false;
+                    self.update_progress = None;
+                    self.update_msg = Some((true, "更新没成功，请检查网络后再试一次".to_string()));
+                }
+            }
+        }
+    }
+
+    /// 「发现新版本」模态弹窗：展示版本号、更新说明（分类标签 + 折叠日志），
+    /// 提供「立即更新」「稍后提醒」两个操作。
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        let info = match &self.update_available {
+            Some(i) => i.clone(),
+            None => return,
+        };
+
+        let mut close = false;
+        let mut install = false;
+
+        // 遮罩：挡住底层，点空白处关闭。
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("update_dialog_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_rect(
+                    egui::Rect::from_min_size(screen.min, screen.size()),
+                    Sense::click(),
+                );
+                ui.painter()
+                    .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(70));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+
+        egui::Window::new("发现新版本")
+            .title_bar(false)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(18, 16))
+                    .show(ui, |ui| {
+                        ui.set_min_width(420.0);
+
+                        // 标题行：版本号 + 关闭
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!("发现新版本  v{}", info.version))
+                                        .size(16.0)
+                                        .strong()
+                                        .color(TEXT),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "当前版本 v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .size(11.5)
+                                    .color(MUTED),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if secondary_small_button(ui, "×").clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        hairline(ui);
+                        ui.add_space(10.0);
+
+                        // 更新精华（分类标签 + 内容）
+                        if !info.highlights.is_empty() {
+                            ui.label(
+                                RichText::new("本次更新").size(12.0).strong().color(MUTED),
+                            );
+                            ui.add_space(6.0);
+                            for (kind, text) in &info.highlights {
+                                ui.horizontal(|ui| {
+                                    let (tag_color, tag_bg) = match kind.as_str() {
+                                        "修复" => (
+                                            Color32::from_rgb(0xE5, 0x4D, 0x4D),
+                                            Color32::from_rgb(0xFD, 0xE8, 0xE8),
+                                        ),
+                                        "优化" => (
+                                            Color32::from_rgb(0x2F, 0x6F, 0xED),
+                                            Color32::from_rgb(0xE8, 0xF0, 0xFE),
+                                        ),
+                                        "删除" => (
+                                            Color32::from_rgb(0x8A, 0x63, 0xD2),
+                                            Color32::from_rgb(0xF0, 0xEB, 0xFB),
+                                        ),
+                                        _ => (
+                                            Color32::from_rgb(0x1E, 0x9E, 0x5A),
+                                            Color32::from_rgb(0xE6, 0xF6, 0xEE),
+                                        ),
+                                    };
+                                    ui.label(
+                                        RichText::new(kind.as_str())
+                                            .size(11.0)
+                                            .color(tag_color)
+                                            .background_color(tag_bg)
+                                            .strong(),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(text.as_str()).size(13.0).color(TEXT));
+                                });
+                                ui.add_space(4.0);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("本次为稳定性更新，无重大功能变化。")
+                                    .size(12.5)
+                                    .color(MUTED),
+                            );
+                        }
+
+                        ui.add_space(8.0);
+
+                        // 完整更新日志（折叠）
+                        if !info.full.is_empty() {
+                            let mut expanded = self.update_log_expanded;
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        expanded,
+                                        RichText::new(if expanded {
+                                            "收起完整更新日志  ▴"
+                                        } else {
+                                            "查看完整更新日志  ▾"
+                                        })
+                                        .size(12.0)
+                                        .color(MONEY_BLUE),
+                                    )
+                                    .clicked()
+                                {
+                                    expanded = !expanded;
+                                }
+                            });
+                            if expanded != self.update_log_expanded {
+                                self.update_log_expanded = expanded;
+                            }
+                            if expanded {
+                                ui.add_space(6.0);
+                                egui::ScrollArea::vertical()
+                                    .max_height(160.0)
+                                    .show(ui, |ui| {
+                                        for line in &info.full {
+                                            ui.label(
+                                                RichText::new(format!("· {line}"))
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            );
+                                        }
+                                    });
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        hairline(ui);
+                        ui.add_space(12.0);
+
+                        // 按钮区
+                        let installing = self.update_installing;
+                        if installing {
+                            ui.label(
+                                RichText::new("正在下载更新包… 完成后将自动重启并升级。")
+                                    .size(12.5)
+                                    .color(MUTED),
+                            );
+                        } else {
+                            ui.horizontal(|ui| {
+                                let primary_w = (ui.available_width() - 10.0) / 2.0;
+                                if ui
+                                    .add_sized(
+                                        [primary_w, 34.0],
+                                        egui::Button::new(
+                                            RichText::new("立即更新").size(13.5).strong(),
+                                        )
+                                        .fill(MONEY_BLUE),
+                                    )
+                                    .clicked()
+                                {
+                                    install = true;
+                                }
+                                if ui
+                                    .add_sized(
+                                        [primary_w, 34.0],
+                                        egui::Button::new(
+                                            RichText::new("稍后提醒我").size(13.5),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                            });
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("更新后自动重启 · 你的数据不受影响")
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    });
+            });
+
+        if install {
+            self.start_update_install();
+        } else if close {
+            self.update_available = None;
+        }
+    }
+
+    /// 右下角更新提示 / 进度浮层（替代原来右上角顶栏的提示）。
+    ///
+    /// 只在有 `update_msg` 或正在安装（有进度）时显示；文案面向用户，
+    /// 不含技术细节。进度条在「正在下载」阶段显示。
+    fn update_toast(&self, ctx: &egui::Context) {
+        let installing = self.update_installing && self.update_progress.is_some();
+        if self.update_msg.is_none() && !installing {
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        // 右下角，留出底部状态栏和边距。
+        let margin = 16.0;
+        let pos = egui::pos2(screen.right() - margin, screen.bottom() - margin);
+        egui::Area::new(egui::Id::unique("update_toast"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(0.0, 0.0))
+            .fixed_pos(pos)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(8.0)
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 2],
+                        blur: 12,
+                        spread: 0,
+                        color: Color32::from_black_alpha(30),
+                    })
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(280.0);
+                        if let Some((err, msg)) = &self.update_msg {
+                            let color = if *err {
+                                Color32::from_rgb(0xC6, 0x39, 0x39)
+                            } else {
+                                TEXT
+                            };
+                            ui.label(RichText::new(msg.as_str()).size(12.5).color(color));
+                        }
+                        // 下载进度条
+                        if let Some((done, total)) = self.update_progress {
+                            ui.add_space(6.0);
+                            if total > 0 {
+                                let ratio = (done as f32 / total as f32).clamp(0.0, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(ratio)
+                                        .desired_width(252.0)
+                                        .show_percentage(),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "已下载 {:.1} MB / {:.1} MB",
+                                        done as f64 / 1024.0 / 1024.0,
+                                        total as f64 / 1024.0 / 1024.0
+                                    ))
+                                    .size(11.0)
+                                    .color(MUTED),
+                                );
+                            } else {
+                                // 未知总大小：用旋转指示 + 已下载量。
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(14.0));
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "正在下载 {:.1} MB…",
+                                            done as f64 / 1024.0 / 1024.0
+                                        ))
+                                        .size(11.5)
+                                        .color(MUTED),
+                                    );
+                                });
+                            }
+                        }
+                    });
+            });
     }
 
     /// 窗口标题显示「软件版本号 · 账号 · 剩余时间」。
@@ -12853,6 +13182,21 @@ fn source_from_groups(
 
 fn edit_key(r: &MsgRow) -> EditKey {
     (r.sort, r.chat.clone(), r.sender.clone(), r.local_id)
+}
+
+/// 注单 / 引用列表的去重键。
+///
+/// 第三位用 `sender`（微信唯一 username）而不是 `nick`（显示名）：显示名可能
+/// 为空、可能多人同名，用它做去重键会误杀「同一会话里同秒同名同内容」的不同
+/// 消息。`sender` 才是消息的唯一归属。
+fn order_key(r: &MsgRow) -> OrderKey {
+    (
+        r.sort,
+        r.chat.clone(),
+        r.sender.clone(),
+        r.content.clone(),
+        r.local_id,
+    )
 }
 
 /// 列表排序键：改过「时间」的注单要按新时间排到对应位置。
@@ -15076,6 +15420,32 @@ fn hairline(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
     ui.painter()
         .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, BORDER));
+}
+
+/// 把更新失败的技术性错误翻译成用户能看懂的提示。
+fn friendly_update_error(e: &str) -> String {
+    match e {
+        "无法访问更新服务器" | "更新服务器返回状态码 404" | "更新服务器返回状态码 500"
+        | "更新服务器返回状态码 502" | "更新服务器返回状态码 503" => {
+            "暂时连不上更新服务器，请稍后再试".to_string()
+        }
+        "更新清单格式错误" | "更新清单缺少 version" | "更新清单缺少 url" => {
+            "更新信息有问题，请稍后再试".to_string()
+        }
+        "下载更新包失败" | "下载的更新包为空" => "下载新版本时出了点问题，请稍后再试".to_string(),
+        s if s.contains("校验失败") => "下载的文件不完整，已为你取消更新，请重试".to_string(),
+        // 系统缺 tar.exe（精简版系统 / 老版 Windows 可能没有）
+        s if s.contains("tar.exe 不存在") || s.contains("缺少解压组件") => {
+            "你的系统缺少解压组件，暂时无法更新".to_string()
+        }
+        // tar.exe 启动失败（极少数环境）
+        s if s.contains("无法调用 tar.exe") => "系统解压组件无法启动，请重启电脑后再试".to_string(),
+        // 解压本身失败：保留退出码和 stderr 供排查
+        s if s.contains("解压失败") => {
+            format!("解压更新包时遇到问题，请重试\n（{s}）")
+        }
+        _ => format!("更新没成功（{e}），请稍后再试"),
+    }
 }
 
 fn count_pill(ui: &mut egui::Ui, n: usize) {
